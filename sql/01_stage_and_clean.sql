@@ -1,65 +1,13 @@
--- ============================================================================
--- File: sql/01_stage_and_clean.sql
--- Branch: feat/02-etl-pipeline
--- Covers: Checklist 3.1 (Staging Counts), Checklist 3.2 (Cleaning & Rejects)
--- ============================================================================
+-- Group 6: Library and facilities use
+-- Stages raw source tables verbatim, deduplicates exact duplicates, applies safe
+-- standardization rules, quarantines unfixable rows to rej.*, loads typed rows
+-- into int.*, and records Checklist 3.1 & 3.2 metrics in audit.load_log.
 
 \set ON_ERROR_STOP on
 
 BEGIN;
 
--- ----------------------------------------------------------------------------
--- Helpers: Safe date (YYYY-MM-DD, MM/DD/YYYY, DD-Mon-YYYY) and time parsers
--- ----------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION pg_temp.safe_parse_date(p_raw TEXT)
-RETURNS DATE
-LANGUAGE plpgsql
-IMMUTABLE
-AS $$
-DECLARE
-    v_clean TEXT := TRIM(p_raw);
-BEGIN
-    IF v_clean IS NULL OR v_clean = '' THEN
-        RETURN NULL;
-    END IF;
-
-    IF v_clean ~ '^\d{4}-\d{2}-\d{2}$' THEN
-        RETURN TO_DATE(v_clean, 'YYYY-MM-DD');
-    ELSIF v_clean ~ '^\d{2}/\d{2}/\d{4}$' THEN
-        RETURN TO_DATE(v_clean, 'MM/DD/YYYY');
-    ELSIF v_clean ~ '^\d{2}-[A-Za-z]{3}-\d{4}$' THEN
-        RETURN TO_DATE(v_clean, 'DD-Mon-YYYY');
-    ELSE
-        RETURN NULL;
-    END IF;
-EXCEPTION
-    WHEN OTHERS THEN
-        RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION pg_temp.safe_parse_time(p_raw TEXT)
-RETURNS TIME
-LANGUAGE plpgsql
-IMMUTABLE
-AS $$
-DECLARE
-    v_clean TEXT := TRIM(p_raw);
-BEGIN
-    IF v_clean IS NULL OR v_clean = '' THEN
-        RETURN NULL;
-    END IF;
-
-    RETURN v_clean::TIME;
-EXCEPTION
-    WHEN OTHERS THEN
-        RETURN NULL;
-END;
-$$;
-
--- ----------------------------------------------------------------------------
--- Step 1 (Checklist 3.1): Truncate & copy src.* -> stg.* with zero modifications
--- ----------------------------------------------------------------------------
+-- Step 1 (Checklist 3.1): Truncate and copy src.* into stg.* with zero modifications
 TRUNCATE TABLE
     stg.stg_facilities,
     stg.stg_facility_daily,
@@ -74,7 +22,7 @@ SELECT * FROM src.facility_daily;
 INSERT INTO stg.stg_library_visits
 SELECT * FROM src.library_visits;
 
--- Checklist 3.1 Verification: Prove src count = stg count (gap = 0)
+-- Checklist 3.1 verification: prove src count = stg count (gap = 0)
 SELECT
     table_name,
     src_count,
@@ -94,9 +42,7 @@ FROM (
            (SELECT COUNT(*) FROM stg.stg_library_visits)
 ) counts;
 
--- ----------------------------------------------------------------------------
 -- Step 2 (Checklist 3.2): Reset int.* and rej.* for clean initial load
--- ----------------------------------------------------------------------------
 TRUNCATE TABLE
     int.int_facilities,
     int.int_facility_daily,
@@ -104,12 +50,19 @@ TRUNCATE TABLE
     rej.rej_facility_daily,
     rej.rej_library_visits;
 
--- ----------------------------------------------------------------------------
--- Step 2A: Deduplicate & standardize facilities -> int.int_facilities
--- ----------------------------------------------------------------------------
+-- Step 2A: Deduplicate and standardize facilities into int.int_facilities
 WITH dedup_facilities AS (
     SELECT DISTINCT *
     FROM stg.stg_facilities
+),
+cleaned_facilities AS (
+    SELECT
+        REGEXP_REPLACE(UPPER(TRIM(facility_code)), '\s+', '-', 'g') AS clean_facility_code,
+        TRIM(facility_name) AS clean_facility_name,
+        UPPER(TRIM(facility_type)) AS clean_facility_type,
+        TRIM(capacity) AS raw_capacity,
+        TRIM(building) AS clean_building
+    FROM dedup_facilities
 )
 INSERT INTO int.int_facilities (
     facility_code,
@@ -118,21 +71,20 @@ INSERT INTO int.int_facilities (
     capacity,
     building
 )
-SELECT
-    REGEXP_REPLACE(UPPER(TRIM(facility_code)), '\s+', '-', 'g') AS facility_code,
-    TRIM(facility_name) AS facility_name,
-    UPPER(TRIM(facility_type)) AS facility_type,
-    TRIM(capacity)::INTEGER AS capacity,
-    TRIM(building) AS building
-FROM dedup_facilities
-WHERE TRIM(COALESCE(facility_code, '')) <> '';
+SELECT DISTINCT ON (clean_facility_code)
+    clean_facility_code,
+    clean_facility_name,
+    clean_facility_type,
+    raw_capacity::integer,
+    clean_building
+FROM cleaned_facilities
+WHERE COALESCE(clean_facility_code, '') <> ''
+  AND raw_capacity ~ '^[0-9]+$'
+  AND raw_capacity::integer > 0
+ORDER BY clean_facility_code;
 
--- ----------------------------------------------------------------------------
 -- Step 2B: Deduplicate, validate, and route facility_daily
--- Audit Gate Target (File 01):
---   1,741 src = 1,713 loaded + 12 rejected (5 unknown facility, 7 invalid visits)
---               + 16 exact duplicates removed (gap = 0)
--- ----------------------------------------------------------------------------
+-- File 01 expected counts: 1,741 src = 1,713 loaded + 12 rejected + 16 duplicates (gap = 0)
 WITH raw_counts AS (
     SELECT COUNT(*) AS src_cnt
     FROM stg.stg_facility_daily
@@ -145,15 +97,64 @@ staged_fd AS (
     SELECT
         d.*,
         REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g') AS clean_facility_code,
-        pg_temp.safe_parse_date(d.usage_date) AS parsed_date,
+        CASE
+            WHEN TRIM(d.usage_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\$'
+             AND (
+                 SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('01','03','05','07','08','10','12')
+                 OR (SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= 30)
+                 OR (
+                     SUBSTRING(TRIM(d.usage_date), 6, 2) = '02'
+                     AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(TRIM(d.usage_date), 'YYYY-MM-DD')
+            WHEN TRIM(d.usage_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}\$'
+             AND (
+                 SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('01','03','05','07','08','10','12')
+                 OR (SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= 30)
+                 OR (
+                     SUBSTRING(TRIM(d.usage_date), 1, 2) = '02'
+                     AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(TRIM(d.usage_date), 'MM/DD/YYYY')
+            WHEN TRIM(d.usage_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}\$'
+             AND (
+                 LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
+                 OR (LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= 30)
+                 OR (
+                     LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) = 'feb'
+                     AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(INITCAP(TRIM(d.usage_date)), 'DD-Mon-YYYY')
+            ELSE NULL
+        END AS parsed_date,
         TRIM(d.visits) AS raw_visits,
         COALESCE(NULLIF(TRIM(d.bookings), ''), '0') AS raw_bookings,
         TRIM(d.hours_open) AS raw_hours_open,
         TRIM(d.peak_occupancy) AS raw_peak_occupancy,
+        CASE
+            WHEN TRIM(d.updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?\$'
+            THEN TRIM(d.updated_at)::timestamp
+            ELSE NULL
+        END AS parsed_updated_at,
         f.facility_type
     FROM dedup_fd d
     LEFT JOIN int.int_facilities f
-        ON f.facility_code = REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g')
+      ON f.facility_code = REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g')
 ),
 classified_fd AS (
     SELECT
@@ -161,27 +162,30 @@ classified_fd AS (
         CASE
             WHEN s.parsed_date IS NULL
                 THEN 'invalid_date'
+            WHEN NOT EXISTS (
+                SELECT 1
+                FROM shared.dim_date dd
+                WHERE dd.full_date = s.parsed_date
+            )
+                THEN 'date_out_of_range'
+            WHEN s.parsed_updated_at IS NULL
+                THEN 'invalid_updated_at'
             WHEN s.clean_facility_code IS NULL OR s.facility_type IS NULL
                 THEN 'unknown_facility_code'
-            WHEN s.raw_visits IS NULL
-              OR s.raw_visits !~ '^-?[0-9]+$'
-              OR s.raw_visits::INTEGER < 0
+            WHEN s.raw_visits IS NULL OR s.raw_visits !~ '^[0-9]+\$'
                 THEN 'invalid_visits'
-            WHEN s.raw_bookings !~ '^-?[0-9]+$'
-              OR s.raw_bookings::INTEGER < 0
+            WHEN s.raw_bookings !~ '^[0-9]+\$'
                 THEN 'invalid_bookings'
             WHEN s.raw_hours_open IS NULL
-              OR s.raw_hours_open !~ '^-?[0-9]+(\.[0-9]+)?$'
-              OR s.raw_hours_open::NUMERIC <= 0
+              OR s.raw_hours_open !~ '^[0-9]+(\.[0-9]+)?\$'
+              OR s.raw_hours_open::numeric <= 0
                 THEN 'invalid_hours_open'
-            WHEN s.raw_peak_occupancy IS NULL
-              OR s.raw_peak_occupancy !~ '^-?[0-9]+$'
-              OR s.raw_peak_occupancy::INTEGER < 0
+            WHEN s.raw_peak_occupancy IS NULL OR s.raw_peak_occupancy !~ '^[0-9]+\$'
                 THEN 'invalid_peak_occupancy'
             WHEN EXTRACT(ISODOW FROM s.parsed_date) = 7
                 THEN 'closed_sunday'
             WHEN (s.facility_type = 'LIBRARY' OR s.clean_facility_code LIKE 'LIB-%')
-             AND s.raw_bookings::INTEGER > 0
+             AND s.raw_bookings::integer > 0
                 THEN 'library_bookings_not_allowed'
             ELSE NULL
         END AS reject_reason
@@ -211,6 +215,19 @@ ins_rej_fd AS (
     WHERE reject_reason IS NOT NULL
     RETURNING 1
 ),
+clean_fd_grain AS (
+    SELECT DISTINCT ON (clean_facility_code, parsed_date)
+        clean_facility_code AS facility_code,
+        parsed_date AS usage_date,
+        raw_visits::integer AS visits,
+        raw_bookings::integer AS bookings,
+        raw_hours_open::numeric(5,2) AS hours_open,
+        raw_peak_occupancy::integer AS peak_occupancy,
+        parsed_updated_at AS updated_at
+    FROM classified_fd
+    WHERE reject_reason IS NULL
+    ORDER BY clean_facility_code, parsed_date, parsed_updated_at DESC
+),
 ins_int_fd AS (
     INSERT INTO int.int_facility_daily (
         facility_code,
@@ -222,15 +239,14 @@ ins_int_fd AS (
         updated_at
     )
     SELECT
-        clean_facility_code,
-        parsed_date,
-        raw_visits::INTEGER,
-        raw_bookings::INTEGER,
-        raw_hours_open::NUMERIC(5,2),
-        raw_peak_occupancy::INTEGER,
-        TRIM(updated_at)::TIMESTAMP
-    FROM classified_fd
-    WHERE reject_reason IS NULL
+        facility_code,
+        usage_date,
+        visits,
+        bookings,
+        hours_open,
+        peak_occupancy,
+        updated_at
+    FROM clean_fd_grain
     RETURNING 1
 )
 INSERT INTO audit.load_log (
@@ -245,19 +261,15 @@ INSERT INTO audit.load_log (
 SELECT
     'facility_daily',
     'INITIAL',
-    CURRENT_DATE,
+    DATE '2026-05-10',
     r.src_cnt,
     (SELECT COUNT(*) FROM ins_int_fd),
     (SELECT COUNT(*) FROM ins_rej_fd),
     r.src_cnt - (SELECT COUNT(*) FROM dedup_fd)
 FROM raw_counts r;
 
--- ----------------------------------------------------------------------------
 -- Step 2C: Deduplicate, validate, and route library_visits
--- Audit Gate Target (File 01):
---   6,794 src = 6,714 loaded + 20 rejected (unknown_student_id)
---               + 60 exact duplicates removed (gap = 0)
--- ----------------------------------------------------------------------------
+-- File 01 expected counts: 6,794 src = 6,714 loaded + 20 rejected + 60 duplicates (gap = 0)
 WITH raw_counts AS (
     SELECT COUNT(*) AS src_cnt
     FROM stg.stg_library_visits
@@ -269,23 +281,89 @@ dedup_lv AS (
 staged_lv AS (
     SELECT
         d.*,
+        TRIM(d.visit_id) AS clean_visit_id,
         REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g') AS clean_facility_code,
         UPPER(TRIM(d.student_id)) AS clean_student_id,
-        pg_temp.safe_parse_date(d.visit_date) AS parsed_visit_date,
-        pg_temp.safe_parse_time(d.time_in) AS parsed_time_in,
+        CASE
+            WHEN TRIM(d.visit_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\$'
+             AND (
+                 SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('01','03','05','07','08','10','12')
+                 OR (SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= 30)
+                 OR (
+                     SUBSTRING(TRIM(d.visit_date), 6, 2) = '02'
+                     AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(TRIM(d.visit_date), 'YYYY-MM-DD')
+            WHEN TRIM(d.visit_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}\$'
+             AND (
+                 SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('01','03','05','07','08','10','12')
+                 OR (SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= 30)
+                 OR (
+                     SUBSTRING(TRIM(d.visit_date), 1, 2) = '02'
+                     AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(TRIM(d.visit_date), 'MM/DD/YYYY')
+            WHEN TRIM(d.visit_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}\$'
+             AND (
+                 LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
+                 OR (LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= 30)
+                 OR (
+                     LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) = 'feb'
+                     AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(INITCAP(TRIM(d.visit_date)), 'DD-Mon-YYYY')
+            ELSE NULL
+        END AS parsed_visit_date,
+        CASE
+            WHEN TRIM(d.time_in) ~ '^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?\$'
+            THEN TRIM(d.time_in)::time
+            ELSE NULL
+        END AS parsed_time_in,
+        CASE
+            WHEN TRIM(d.recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?\$'
+            THEN TRIM(d.recorded_at)::timestamp
+            ELSE NULL
+        END AS parsed_recorded_at,
         f.facility_type
     FROM dedup_lv d
     LEFT JOIN int.int_facilities f
-        ON f.facility_code = REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g')
+      ON f.facility_code = REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g')
 ),
 classified_lv AS (
     SELECT
         s.*,
         CASE
+            WHEN COALESCE(s.clean_visit_id, '') = ''
+                THEN 'invalid_visit_id'
             WHEN s.parsed_visit_date IS NULL
                 THEN 'invalid_date'
+            WHEN NOT EXISTS (
+                SELECT 1
+                FROM shared.dim_date dd
+                WHERE dd.full_date = s.parsed_visit_date
+            )
+                THEN 'date_out_of_range'
             WHEN s.parsed_time_in IS NULL
                 THEN 'invalid_time_in'
+            WHEN s.parsed_time_in < TIME '08:00:00' OR s.parsed_time_in >= TIME '20:00:00'
+                THEN 'outside_operating_hours'
+            WHEN s.parsed_recorded_at IS NULL
+                THEN 'invalid_recorded_at'
             WHEN s.clean_facility_code IS NULL OR s.facility_type IS NULL
                 THEN 'unknown_facility_code'
             WHEN s.clean_student_id IS NULL
@@ -324,6 +402,18 @@ ins_rej_lv AS (
     WHERE reject_reason IS NOT NULL
     RETURNING 1
 ),
+clean_lv_grain AS (
+    SELECT DISTINCT ON (clean_visit_id)
+        clean_visit_id AS visit_id,
+        clean_student_id AS student_id,
+        clean_facility_code AS facility_code,
+        parsed_visit_date AS visit_date,
+        parsed_time_in AS time_in,
+        parsed_recorded_at AS recorded_at
+    FROM classified_lv
+    WHERE reject_reason IS NULL
+    ORDER BY clean_visit_id, parsed_recorded_at DESC
+),
 ins_int_lv AS (
     INSERT INTO int.int_library_visits (
         visit_id,
@@ -334,14 +424,13 @@ ins_int_lv AS (
         recorded_at
     )
     SELECT
-        TRIM(visit_id),
-        clean_student_id,
-        clean_facility_code,
-        parsed_visit_date,
-        parsed_time_in,
-        TRIM(recorded_at)::TIMESTAMP
-    FROM classified_lv
-    WHERE reject_reason IS NULL
+        visit_id,
+        student_id,
+        facility_code,
+        visit_date,
+        time_in,
+        recorded_at
+    FROM clean_lv_grain
     RETURNING 1
 )
 INSERT INTO audit.load_log (
@@ -356,7 +445,7 @@ INSERT INTO audit.load_log (
 SELECT
     'library_visits',
     'INITIAL',
-    CURRENT_DATE,
+    DATE '2026-05-10',
     r.src_cnt,
     (SELECT COUNT(*) FROM ins_int_lv),
     (SELECT COUNT(*) FROM ins_rej_lv),
@@ -365,13 +454,12 @@ FROM raw_counts r;
 
 COMMIT;
 
--- ----------------------------------------------------------------------------
--- Audit Gate Summary & Reject Reason Breakdown (Checklist 3.2)
--- ----------------------------------------------------------------------------
+-- Checklist 3.2: Load reconciliation and reject reason breakdown
 SELECT
     load_id,
     source_name,
     load_type,
+    load_date,
     source_rows,
     loaded_rows,
     rejected_rows,
@@ -389,3 +477,38 @@ SELECT 'rej_library_visits' AS reject_table, reject_reason, COUNT(*) AS row_coun
 FROM rej.rej_library_visits
 GROUP BY reject_reason
 ORDER BY reject_table, reject_reason;
+
+-- Checklist 3.2: Distinct rows touched by each safe standardization rule (deduplicated staging)
+WITH dedup_fd AS (
+    SELECT DISTINCT * FROM stg.stg_facility_daily
+),
+dedup_lv AS (
+    SELECT DISTINCT * FROM stg.stg_library_visits
+)
+SELECT
+    'facility_daily' AS source_table,
+    COUNT(*) AS distinct_staged_rows,
+    COUNT(*) FILTER (
+        WHERE facility_code IS DISTINCT FROM REGEXP_REPLACE(UPPER(TRIM(facility_code)), '\s+', '-', 'g')
+    ) AS facility_code_normalized,
+    COUNT(*) FILTER (
+        WHERE TRIM(usage_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}\$'
+           OR TRIM(usage_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}\$'
+    ) AS mixed_date_format_parsed,
+    0 AS student_id_normalized
+FROM dedup_fd
+UNION ALL
+SELECT
+    'library_visits' AS source_table,
+    COUNT(*) AS distinct_staged_rows,
+    COUNT(*) FILTER (
+        WHERE facility_code IS DISTINCT FROM REGEXP_REPLACE(UPPER(TRIM(facility_code)), '\s+', '-', 'g')
+    ) AS facility_code_normalized,
+    COUNT(*) FILTER (
+        WHERE TRIM(visit_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}\$'
+           OR TRIM(visit_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}\$'
+    ) AS mixed_date_format_parsed,
+    COUNT(*) FILTER (
+        WHERE student_id IS DISTINCT FROM UPPER(TRIM(student_id))
+    ) AS student_id_normalized
+FROM dedup_lv;

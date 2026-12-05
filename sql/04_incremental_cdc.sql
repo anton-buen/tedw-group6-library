@@ -1,17 +1,12 @@
--- ============================================================================
--- File: sql/04_incremental_cdc.sql
--- Branch: feat/02-etl-pipeline
--- Covers: Checklist 3.7 (Incremental CDC MERGE), Checklist 3.8 (Schema Check),
---         Checklist 3.9 (Two-Case Idempotent Rerun Check)
--- Run AFTER source/02_library_changes.sql has been applied once.
--- ============================================================================
+-- Group 6: Library and facilities use
+-- Runs Checklist 3.8 schema-drift check, applies File 02 incremental CDC updates
+-- via PostgreSQL 16 TEMP TABLE + top-level MERGE INTO inside BEGIN ... COMMIT,
+-- advances audit.etl_watermark, and verifies Checklist 3.9 two-case idempotency.
+-- Run after source/02_library_changes.sql has been applied once.
 
 \set ON_ERROR_STOP on
 
--- ----------------------------------------------------------------------------
 -- Part A (Checklist 3.8): Live src vs. stg schema-change check (FULL OUTER JOIN)
--- Immediately surfaces added, dropped, or re-typed columns for Long Test 4.
--- ----------------------------------------------------------------------------
 WITH src_cols AS (
     SELECT
         table_name AS entity_name,
@@ -52,9 +47,7 @@ ORDER BY
     entity_name,
     COALESCE(s.ordinal_position, g.ordinal_position);
 
--- ----------------------------------------------------------------------------
--- Part B: Inspect watermarks & corrected row BEFORE incremental CDC
--- ----------------------------------------------------------------------------
+-- Part B: Print watermarks and corrected row before incremental CDC
 SELECT 'BEFORE_CDC' AS checkpoint, source_name, last_value
 FROM audit.etl_watermark
 ORDER BY source_name;
@@ -74,237 +67,226 @@ JOIN shared.dim_date dd   ON f.date_key = dd.date_key
 WHERE df.facility_code = 'LIB-GEN'
   AND dd.full_date = DATE '2026-04-23';
 
--- ----------------------------------------------------------------------------
--- Part C (Checklist 3.7): Transactional Incremental CDC + MERGE INTO
--- ----------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION pg_temp.safe_parse_date(p_raw TEXT)
-RETURNS DATE
-LANGUAGE plpgsql
-IMMUTABLE
-AS $$
-DECLARE
-    v_clean TEXT := TRIM(p_raw);
-BEGIN
-    IF v_clean IS NULL OR v_clean = '' THEN
-        RETURN NULL;
-    END IF;
-
-    IF v_clean ~ '^\d{4}-\d{2}-\d{2}$' THEN
-        RETURN TO_DATE(v_clean, 'YYYY-MM-DD');
-    ELSIF v_clean ~ '^\d{2}/\d{2}/\d{4}$' THEN
-        RETURN TO_DATE(v_clean, 'MM/DD/YYYY');
-    ELSIF v_clean ~ '^\d{2}-[A-Za-z]{3}-\d{4}$' THEN
-        RETURN TO_DATE(v_clean, 'DD-Mon-YYYY');
-    ELSE
-        RETURN NULL;
-    END IF;
-EXCEPTION
-    WHEN OTHERS THEN
-        RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION pg_temp.safe_parse_time(p_raw TEXT)
-RETURNS TIME
-LANGUAGE plpgsql
-IMMUTABLE
-AS $$
-DECLARE
-    v_clean TEXT := TRIM(p_raw);
-BEGIN
-    IF v_clean IS NULL OR v_clean = '' THEN
-        RETURN NULL;
-    END IF;
-
-    RETURN v_clean::TIME;
-EXCEPTION
-    WHEN OTHERS THEN
-        RETURN NULL;
-END;
-$$;
-
+-- Part C (Checklist 3.7): Transactional incremental CDC + top-level MERGE INTO
 BEGIN;
 
--- Keep stg.* synchronized with live src.*
+-- Synchronize stg.* with live src.*
 TRUNCATE TABLE stg.stg_facility_daily, stg.stg_library_visits;
 INSERT INTO stg.stg_facility_daily SELECT * FROM src.facility_daily;
 INSERT INTO stg.stg_library_visits SELECT * FROM src.library_visits;
 
--- 1. Incremental facility_daily (updated_at > watermark)
---    Audit Gate Target: +63 inserted, 8 updated -> 1,776 total loaded
---    New watermark: 2026-05-18 10:28:00
-CREATE TEMP TABLE tmp_fd_cdc_stats (
-    delta_raw_cnt   INTEGER,
-    dedup_cnt       INTEGER,
-    inserted_cnt    INTEGER,
-    updated_cnt     INTEGER,
-    rejected_cnt    INTEGER
-) ON COMMIT DROP;
-
-WITH wm AS (
+-- 1. Stage, deduplicate, and classify facility_daily rows past watermark
+CREATE TEMP TABLE tmp_fd_delta_raw ON COMMIT DROP AS
+SELECT s.*
+FROM stg.stg_facility_daily s
+CROSS JOIN (
     SELECT last_value AS last_wm
     FROM audit.etl_watermark
     WHERE source_name = 'facility_daily'
-),
-delta_raw AS (
-    SELECT s.*
-    FROM stg.stg_facility_daily s
-    CROSS JOIN wm
-    WHERE TRIM(s.updated_at)::TIMESTAMP > wm.last_wm
-),
-dedup_delta AS (
-    SELECT DISTINCT *
-    FROM delta_raw
-),
-staged_delta AS (
+) wm
+WHERE TRIM(s.updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
+  AND TRIM(s.updated_at)::timestamp > wm.last_wm;
+
+CREATE TEMP TABLE tmp_fd_dedup ON COMMIT DROP AS
+SELECT DISTINCT *
+FROM tmp_fd_delta_raw;
+
+CREATE TEMP TABLE tmp_fd_classified ON COMMIT DROP AS
+WITH staged_delta AS (
     SELECT
         d.*,
         REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g') AS clean_facility_code,
-        pg_temp.safe_parse_date(d.usage_date) AS parsed_date,
+        CASE
+            WHEN TRIM(d.usage_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$'
+             AND (
+                 SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('01','03','05','07','08','10','12')
+                 OR (SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= 30)
+                 OR (
+                     SUBSTRING(TRIM(d.usage_date), 6, 2) = '02'
+                     AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(TRIM(d.usage_date), 'YYYY-MM-DD')
+            WHEN TRIM(d.usage_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}$'
+             AND (
+                 SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('01','03','05','07','08','10','12')
+                 OR (SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= 30)
+                 OR (
+                     SUBSTRING(TRIM(d.usage_date), 1, 2) = '02'
+                     AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(TRIM(d.usage_date), 'MM/DD/YYYY')
+            WHEN TRIM(d.usage_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}$'
+             AND (
+                 LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
+                 OR (LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= 30)
+                 OR (
+                     LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) = 'feb'
+                     AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(INITCAP(TRIM(d.usage_date)), 'DD-Mon-YYYY')
+            ELSE NULL
+        END AS parsed_date,
         TRIM(d.visits) AS raw_visits,
         COALESCE(NULLIF(TRIM(d.bookings), ''), '0') AS raw_bookings,
         TRIM(d.hours_open) AS raw_hours_open,
         TRIM(d.peak_occupancy) AS raw_peak_occupancy,
+        CASE
+            WHEN TRIM(d.updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
+            THEN TRIM(d.updated_at)::timestamp
+            ELSE NULL
+        END AS parsed_updated_at,
         f.facility_type
-    FROM dedup_delta d
+    FROM tmp_fd_dedup d
     LEFT JOIN int.int_facilities f
       ON f.facility_code = REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g')
-),
-classified_delta AS (
-    SELECT
-        s.*,
-        CASE
-            WHEN s.parsed_date IS NULL
-                THEN 'invalid_date'
-            WHEN s.clean_facility_code IS NULL OR s.facility_type IS NULL
-                THEN 'unknown_facility_code'
-            WHEN s.raw_visits IS NULL
-              OR s.raw_visits !~ '^-?[0-9]+$'
-              OR s.raw_visits::INTEGER < 0
-                THEN 'invalid_visits'
-            WHEN s.raw_bookings !~ '^-?[0-9]+$'
-              OR s.raw_bookings::INTEGER < 0
-                THEN 'invalid_bookings'
-            WHEN s.raw_hours_open IS NULL
-              OR s.raw_hours_open !~ '^-?[0-9]+(\.[0-9]+)?$'
-              OR s.raw_hours_open::NUMERIC <= 0
-                THEN 'invalid_hours_open'
-            WHEN s.raw_peak_occupancy IS NULL
-              OR s.raw_peak_occupancy !~ '^-?[0-9]+$'
-              OR s.raw_peak_occupancy::INTEGER < 0
-                THEN 'invalid_peak_occupancy'
-            WHEN EXTRACT(ISODOW FROM s.parsed_date) = 7
-                THEN 'closed_sunday'
-            WHEN (s.facility_type = 'LIBRARY' OR s.clean_facility_code LIKE 'LIB-%')
-             AND s.raw_bookings::INTEGER > 0
-                THEN 'library_bookings_not_allowed'
-            ELSE NULL
-        END AS reject_reason
-    FROM staged_delta s
-),
-ins_rej AS (
-    INSERT INTO rej.rej_facility_daily (
-        facility_code, usage_date, visits, bookings,
-        hours_open, peak_occupancy, updated_at, reject_reason
-    )
-    SELECT
-        facility_code, usage_date, visits, bookings,
-        hours_open, peak_occupancy, updated_at, reject_reason
-    FROM classified_delta
-    WHERE reject_reason IS NOT NULL
-    RETURNING 1
-),
-clean_latest AS (
-    SELECT DISTINCT ON (clean_facility_code, parsed_date)
-        clean_facility_code              AS facility_code,
-        parsed_date                      AS usage_date,
-        raw_visits::INTEGER              AS visits,
-        raw_bookings::INTEGER            AS bookings,
-        raw_hours_open::NUMERIC(5,2)     AS hours_open,
-        raw_peak_occupancy::INTEGER      AS peak_occupancy,
-        TRIM(updated_at)::TIMESTAMP      AS updated_at
-    FROM classified_delta
-    WHERE reject_reason IS NULL
-    ORDER BY clean_facility_code, parsed_date, TRIM(updated_at)::TIMESTAMP DESC
-),
-upsert_int AS (
-    MERGE INTO int.int_facility_daily AS tgt
-    USING clean_latest AS src
-       ON tgt.facility_code = src.facility_code
-      AND tgt.usage_date    = src.usage_date
-    WHEN MATCHED THEN
-        UPDATE SET
-            visits         = src.visits,
-            bookings       = src.bookings,
-            hours_open     = src.hours_open,
-            peak_occupancy = src.peak_occupancy,
-            updated_at     = src.updated_at
-    WHEN NOT MATCHED THEN
-        INSERT (facility_code, usage_date, visits, bookings, hours_open, peak_occupancy, updated_at)
-        VALUES (src.facility_code, src.usage_date, src.visits, src.bookings, src.hours_open, src.peak_occupancy, src.updated_at)
-    RETURNING 1
-),
-mart_source AS (
-    SELECT
-        df.facility_key,
-        dd.date_key,
-        dd.term_key,
-        c.visits,
-        c.bookings,
-        c.hours_open,
-        c.peak_occupancy,
-        c.updated_at AS source_updated_at
-    FROM clean_latest c
-    JOIN mart.dim_facility df
-      ON df.facility_code = c.facility_code
-     AND df.is_current = TRUE
-    JOIN shared.dim_date dd
-      ON dd.full_date = c.usage_date
-),
-split_counts AS (
-    SELECT
-        COUNT(*) FILTER (WHERE tgt.facility_key IS NULL)     AS ins_cnt,
-        COUNT(*) FILTER (WHERE tgt.facility_key IS NOT NULL) AS upd_cnt
-    FROM mart_source s
-    LEFT JOIN mart.fct_facility_day tgt
-      ON tgt.facility_key = s.facility_key
-     AND tgt.date_key     = s.date_key
-),
-merge_mart AS (
-    MERGE INTO mart.fct_facility_day AS tgt
-    USING mart_source AS src
-       ON tgt.facility_key = src.facility_key
-      AND tgt.date_key     = src.date_key
-    WHEN MATCHED THEN
-        UPDATE SET
-            term_key          = src.term_key,
-            visits            = src.visits,
-            bookings          = src.bookings,
-            hours_open        = src.hours_open,
-            peak_occupancy    = src.peak_occupancy,
-            source_updated_at = src.source_updated_at
-    WHEN NOT MATCHED THEN
-        INSERT (facility_key, date_key, term_key, visits, bookings, hours_open, peak_occupancy, source_updated_at)
-        VALUES (src.facility_key, src.date_key, src.term_key, src.visits, src.bookings, src.hours_open, src.peak_occupancy, src.source_updated_at)
-    RETURNING 1
-),
-adv_wm AS (
-    UPDATE audit.etl_watermark
-    SET last_value = COALESCE((SELECT MAX(updated_at) FROM clean_latest), last_value)
-    WHERE source_name = 'facility_daily'
-    RETURNING last_value
 )
-INSERT INTO tmp_fd_cdc_stats (delta_raw_cnt, dedup_cnt, inserted_cnt, updated_cnt, rejected_cnt)
 SELECT
-    (SELECT COUNT(*) FROM delta_raw),
-    (SELECT COUNT(*) FROM dedup_delta),
-    sc.ins_cnt,
-    sc.upd_cnt,
-    (SELECT COUNT(*) FROM ins_rej)
-FROM split_counts sc
-CROSS JOIN adv_wm
-WHERE (SELECT COUNT(*) FROM merge_mart) >= 0
-  AND (SELECT COUNT(*) FROM upsert_int) >= 0;
+    s.*,
+    CASE
+        WHEN s.parsed_date IS NULL
+            THEN 'invalid_date'
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM shared.dim_date dd
+            WHERE dd.full_date = s.parsed_date
+        )
+            THEN 'date_out_of_range'
+        WHEN s.parsed_updated_at IS NULL
+            THEN 'invalid_updated_at'
+        WHEN s.clean_facility_code IS NULL OR s.facility_type IS NULL
+            THEN 'unknown_facility_code'
+        WHEN s.raw_visits IS NULL OR s.raw_visits !~ '^[0-9]+$'
+            THEN 'invalid_visits'
+        WHEN s.raw_bookings !~ '^[0-9]+$'
+            THEN 'invalid_bookings'
+        WHEN s.raw_hours_open IS NULL
+          OR s.raw_hours_open !~ '^[0-9]+(\.[0-9]+)?$'
+          OR s.raw_hours_open::numeric <= 0
+            THEN 'invalid_hours_open'
+        WHEN s.raw_peak_occupancy IS NULL OR s.raw_peak_occupancy !~ '^[0-9]+$'
+            THEN 'invalid_peak_occupancy'
+        WHEN EXTRACT(ISODOW FROM s.parsed_date) = 7
+            THEN 'closed_sunday'
+        WHEN (s.facility_type = 'LIBRARY' OR s.clean_facility_code LIKE 'LIB-%')
+         AND s.raw_bookings::integer > 0
+            THEN 'library_bookings_not_allowed'
+        ELSE NULL
+    END AS reject_reason
+FROM staged_delta s;
+
+INSERT INTO rej.rej_facility_daily (
+    facility_code,
+    usage_date,
+    visits,
+    bookings,
+    hours_open,
+    peak_occupancy,
+    updated_at,
+    reject_reason
+)
+SELECT
+    facility_code,
+    usage_date,
+    visits,
+    bookings,
+    hours_open,
+    peak_occupancy,
+    updated_at,
+    reject_reason
+FROM tmp_fd_classified
+WHERE reject_reason IS NOT NULL;
+
+CREATE TEMP TABLE tmp_fd_clean ON COMMIT DROP AS
+SELECT DISTINCT ON (clean_facility_code, parsed_date)
+    clean_facility_code         AS facility_code,
+    parsed_date                 AS usage_date,
+    raw_visits::integer         AS visits,
+    raw_bookings::integer       AS bookings,
+    raw_hours_open::numeric(5,2) AS hours_open,
+    raw_peak_occupancy::integer AS peak_occupancy,
+    parsed_updated_at           AS updated_at
+FROM tmp_fd_classified
+WHERE reject_reason IS NULL
+ORDER BY clean_facility_code, parsed_date, parsed_updated_at DESC;
+
+CREATE TEMP TABLE tmp_fd_mart_ready ON COMMIT DROP AS
+SELECT
+    df.facility_key,
+    dd.date_key,
+    dd.term_key,
+    c.visits,
+    c.bookings,
+    c.hours_open,
+    c.peak_occupancy,
+    c.updated_at AS source_updated_at
+FROM tmp_fd_clean c
+JOIN mart.dim_facility df
+  ON df.facility_code = c.facility_code
+ AND df.is_current = TRUE
+JOIN shared.dim_date dd
+  ON dd.full_date = c.usage_date;
+
+CREATE TEMP TABLE tmp_fd_cdc_stats ON COMMIT DROP AS
+SELECT
+    (SELECT COUNT(*) FROM tmp_fd_delta_raw) AS delta_raw_cnt,
+    (SELECT COUNT(*) FROM tmp_fd_dedup)     AS dedup_cnt,
+    COUNT(*) FILTER (WHERE tgt.facility_key IS NULL)     AS inserted_cnt,
+    COUNT(*) FILTER (WHERE tgt.facility_key IS NOT NULL) AS updated_cnt,
+    (SELECT COUNT(*) FROM tmp_fd_classified WHERE reject_reason IS NOT NULL) AS rejected_cnt
+FROM tmp_fd_mart_ready s
+LEFT JOIN mart.fct_facility_day tgt
+  ON tgt.facility_key = s.facility_key
+ AND tgt.date_key     = s.date_key;
+
+MERGE INTO int.int_facility_daily AS tgt
+USING tmp_fd_clean AS src
+   ON tgt.facility_code = src.facility_code
+  AND tgt.usage_date    = src.usage_date
+WHEN MATCHED THEN
+    UPDATE SET
+        visits         = src.visits,
+        bookings       = src.bookings,
+        hours_open     = src.hours_open,
+        peak_occupancy = src.peak_occupancy,
+        updated_at     = src.updated_at
+WHEN NOT MATCHED THEN
+    INSERT (facility_code, usage_date, visits, bookings, hours_open, peak_occupancy, updated_at)
+    VALUES (src.facility_code, src.usage_date, src.visits, src.bookings, src.hours_open, src.peak_occupancy, src.updated_at);
+
+MERGE INTO mart.fct_facility_day AS tgt
+USING tmp_fd_mart_ready AS src
+   ON tgt.facility_key = src.facility_key
+  AND tgt.date_key     = src.date_key
+WHEN MATCHED THEN
+    UPDATE SET
+        term_key          = src.term_key,
+        visits            = src.visits,
+        bookings          = src.bookings,
+        hours_open        = src.hours_open,
+        peak_occupancy    = src.peak_occupancy,
+        source_updated_at = src.source_updated_at
+WHEN NOT MATCHED THEN
+    INSERT (facility_key, date_key, term_key, visits, bookings, hours_open, peak_occupancy, source_updated_at)
+    VALUES (src.facility_key, src.date_key, src.term_key, src.visits, src.bookings, src.hours_open, src.peak_occupancy, src.source_updated_at);
+
+UPDATE audit.etl_watermark
+SET last_value = COALESCE((SELECT MAX(updated_at) FROM tmp_fd_clean), last_value)
+WHERE source_name = 'facility_daily';
 
 INSERT INTO audit.load_log (
     source_name,
@@ -325,187 +307,238 @@ SELECT
     delta_raw_cnt - dedup_cnt
 FROM tmp_fd_cdc_stats;
 
--- 2. Incremental library_visits (recorded_at > watermark)
---    Audit Gate Target: +342 inserted, 0 updated -> 7,056 total loaded
---    New watermark: 2026-05-16 19:57:00
-CREATE TEMP TABLE tmp_lv_cdc_stats (
-    delta_raw_cnt   INTEGER,
-    dedup_cnt       INTEGER,
-    inserted_cnt    INTEGER,
-    updated_cnt     INTEGER,
-    rejected_cnt    INTEGER
-) ON COMMIT DROP;
-
-WITH wm AS (
+-- 2. Stage, deduplicate, and classify library_visits rows past watermark
+CREATE TEMP TABLE tmp_lv_delta_raw ON COMMIT DROP AS
+SELECT s.*
+FROM stg.stg_library_visits s
+CROSS JOIN (
     SELECT last_value AS last_wm
     FROM audit.etl_watermark
     WHERE source_name = 'library_visits'
-),
-delta_raw AS (
-    SELECT s.*
-    FROM stg.stg_library_visits s
-    CROSS JOIN wm
-    WHERE TRIM(s.recorded_at)::TIMESTAMP > wm.last_wm
-),
-dedup_delta AS (
-    SELECT DISTINCT *
-    FROM delta_raw
-),
-staged_delta AS (
+) wm
+WHERE TRIM(s.recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
+  AND TRIM(s.recorded_at)::timestamp > wm.last_wm;
+
+CREATE TEMP TABLE tmp_lv_dedup ON COMMIT DROP AS
+SELECT DISTINCT *
+FROM tmp_lv_delta_raw;
+
+CREATE TEMP TABLE tmp_lv_classified ON COMMIT DROP AS
+WITH staged_delta AS (
     SELECT
         d.*,
+        TRIM(d.visit_id) AS clean_visit_id,
         REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g') AS clean_facility_code,
         UPPER(TRIM(d.student_id)) AS clean_student_id,
-        pg_temp.safe_parse_date(d.visit_date) AS parsed_visit_date,
-        pg_temp.safe_parse_time(d.time_in) AS parsed_time_in,
+        CASE
+            WHEN TRIM(d.visit_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$'
+             AND (
+                 SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('01','03','05','07','08','10','12')
+                 OR (SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= 30)
+                 OR (
+                     SUBSTRING(TRIM(d.visit_date), 6, 2) = '02'
+                     AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(TRIM(d.visit_date), 'YYYY-MM-DD')
+            WHEN TRIM(d.visit_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}$'
+             AND (
+                 SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('01','03','05','07','08','10','12')
+                 OR (SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= 30)
+                 OR (
+                     SUBSTRING(TRIM(d.visit_date), 1, 2) = '02'
+                     AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(TRIM(d.visit_date), 'MM/DD/YYYY')
+            WHEN TRIM(d.visit_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}$'
+             AND (
+                 LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
+                 OR (LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= 30)
+                 OR (
+                     LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) = 'feb'
+                     AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(INITCAP(TRIM(d.visit_date)), 'DD-Mon-YYYY')
+            ELSE NULL
+        END AS parsed_visit_date,
+        CASE
+            WHEN TRIM(d.time_in) ~ '^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
+            THEN TRIM(d.time_in)::time
+            ELSE NULL
+        END AS parsed_time_in,
+        CASE
+            WHEN TRIM(d.recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
+            THEN TRIM(d.recorded_at)::timestamp
+            ELSE NULL
+        END AS parsed_recorded_at,
         f.facility_type
-    FROM dedup_delta d
+    FROM tmp_lv_dedup d
     LEFT JOIN int.int_facilities f
       ON f.facility_code = REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g')
-),
-classified_delta AS (
-    SELECT
-        s.*,
-        CASE
-            WHEN s.parsed_visit_date IS NULL
-                THEN 'invalid_date'
-            WHEN s.parsed_time_in IS NULL
-                THEN 'invalid_time_in'
-            WHEN s.clean_facility_code IS NULL OR s.facility_type IS NULL
-                THEN 'unknown_facility_code'
-            WHEN s.clean_student_id IS NULL
-              OR s.clean_student_id = ''
-              OR NOT EXISTS (
-                  SELECT 1
-                  FROM shared.dim_student ds
-                  WHERE ds.student_id = s.clean_student_id
-              )
-                THEN 'unknown_student_id'
-            WHEN EXTRACT(ISODOW FROM s.parsed_visit_date) = 7
-                THEN 'closed_sunday'
-            ELSE NULL
-        END AS reject_reason
-    FROM staged_delta s
-),
-ins_rej AS (
-    INSERT INTO rej.rej_library_visits (
-        visit_id, student_id, facility_code, visit_date, time_in, recorded_at, reject_reason
-    )
-    SELECT
-        visit_id, student_id, facility_code, visit_date, time_in, recorded_at, reject_reason
-    FROM classified_delta
-    WHERE reject_reason IS NOT NULL
-    RETURNING 1
-),
-clean_latest AS (
-    SELECT DISTINCT ON (TRIM(visit_id))
-        TRIM(visit_id)                AS visit_id,
-        clean_student_id              AS student_id,
-        clean_facility_code           AS facility_code,
-        parsed_visit_date             AS visit_date,
-        parsed_time_in                AS time_in,
-        TRIM(recorded_at)::TIMESTAMP  AS recorded_at
-    FROM classified_delta
-    WHERE reject_reason IS NULL
-    ORDER BY TRIM(visit_id), TRIM(recorded_at)::TIMESTAMP DESC
-),
-upsert_int AS (
-    MERGE INTO int.int_library_visits AS tgt
-    USING clean_latest AS src
-       ON tgt.visit_id = src.visit_id
-    WHEN MATCHED THEN
-        UPDATE SET
-            student_id    = src.student_id,
-            facility_code = src.facility_code,
-            visit_date    = src.visit_date,
-            time_in       = src.time_in,
-            recorded_at   = src.recorded_at
-    WHEN NOT MATCHED THEN
-        INSERT (visit_id, student_id, facility_code, visit_date, time_in, recorded_at)
-        VALUES (src.visit_id, src.student_id, src.facility_code, src.visit_date, src.time_in, src.recorded_at)
-    RETURNING 1
-),
-mart_source AS (
-    SELECT
-        c.visit_id,
-        dd.date_key,
-        dd.term_key,
-        ds.student_key,
-        df.facility_key,
-        vc.visit_context_key,
-        c.time_in,
-        c.recorded_at AS source_recorded_at
-    FROM clean_latest c
-    JOIN shared.dim_date dd
-      ON dd.full_date = c.visit_date
-    JOIN mart.dim_facility df
-      ON df.facility_code = c.facility_code
-     AND df.is_current = TRUE
-    JOIN shared.dim_student ds
-      ON ds.student_id = c.student_id
-     AND ds.valid_from <= c.visit_date
-     AND c.visit_date < ds.valid_to
-    JOIN mart.dim_visit_context vc
-      ON vc.time_of_day_band = CASE
-            WHEN c.time_in >= TIME '08:00:00' AND c.time_in < TIME '12:00:00' THEN 'Morning'
-            WHEN c.time_in >= TIME '12:00:00' AND c.time_in < TIME '17:00:00' THEN 'Afternoon'
-            WHEN c.time_in >= TIME '17:00:00' AND c.time_in < TIME '20:00:00' THEN 'Evening'
-         END
-     AND vc.day_type = CASE
-            WHEN EXTRACT(ISODOW FROM c.visit_date) = 6 THEN 'Saturday'
-            ELSE 'Weekday'
-         END
-     AND vc.is_exam_week = dd.is_exam_week
-),
-split_counts AS (
-    SELECT
-        COUNT(*) FILTER (WHERE tgt.visit_id IS NULL)     AS ins_cnt,
-        COUNT(*) FILTER (WHERE tgt.visit_id IS NOT NULL) AS upd_cnt
-    FROM mart_source s
-    LEFT JOIN mart.fct_library_attendance tgt
-      ON tgt.visit_id = s.visit_id
-),
-merge_mart AS (
-    MERGE INTO mart.fct_library_attendance AS tgt
-    USING mart_source AS src
-       ON tgt.visit_id = src.visit_id
-    WHEN MATCHED THEN
-        UPDATE SET
-            date_key           = src.date_key,
-            term_key           = src.term_key,
-            student_key        = src.student_key,
-            facility_key       = src.facility_key,
-            visit_context_key  = src.visit_context_key,
-            time_in            = src.time_in,
-            source_recorded_at = src.source_recorded_at
-    WHEN NOT MATCHED THEN
-        INSERT (
-            visit_id, date_key, term_key, student_key,
-            facility_key, visit_context_key, time_in, source_recorded_at
-        )
-        VALUES (
-            src.visit_id, src.date_key, src.term_key, src.student_key,
-            src.facility_key, src.visit_context_key, src.time_in, src.source_recorded_at
-        )
-    RETURNING 1
-),
-adv_wm AS (
-    UPDATE audit.etl_watermark
-    SET last_value = COALESCE((SELECT MAX(recorded_at) FROM clean_latest), last_value)
-    WHERE source_name = 'library_visits'
-    RETURNING last_value
 )
-INSERT INTO tmp_lv_cdc_stats (delta_raw_cnt, dedup_cnt, inserted_cnt, updated_cnt, rejected_cnt)
 SELECT
-    (SELECT COUNT(*) FROM delta_raw),
-    (SELECT COUNT(*) FROM dedup_delta),
-    sc.ins_cnt,
-    sc.upd_cnt,
-    (SELECT COUNT(*) FROM ins_rej)
-FROM split_counts sc
-CROSS JOIN adv_wm
-WHERE (SELECT COUNT(*) FROM merge_mart) >= 0
-  AND (SELECT COUNT(*) FROM upsert_int) >= 0;
+    s.*,
+    CASE
+        WHEN COALESCE(s.clean_visit_id, '') = ''
+            THEN 'invalid_visit_id'
+        WHEN s.parsed_visit_date IS NULL
+            THEN 'invalid_date'
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM shared.dim_date dd
+            WHERE dd.full_date = s.parsed_visit_date
+        )
+            THEN 'date_out_of_range'
+        WHEN s.parsed_time_in IS NULL
+            THEN 'invalid_time_in'
+        WHEN s.parsed_time_in < TIME '08:00:00' OR s.parsed_time_in >= TIME '20:00:00'
+            THEN 'outside_operating_hours'
+        WHEN s.parsed_recorded_at IS NULL
+            THEN 'invalid_recorded_at'
+        WHEN s.clean_facility_code IS NULL OR s.facility_type IS NULL
+            THEN 'unknown_facility_code'
+        WHEN s.clean_student_id IS NULL
+          OR s.clean_student_id = ''
+          OR NOT EXISTS (
+              SELECT 1
+              FROM shared.dim_student ds
+              WHERE ds.student_id = s.clean_student_id
+          )
+            THEN 'unknown_student_id'
+        WHEN EXTRACT(ISODOW FROM s.parsed_visit_date) = 7
+            THEN 'closed_sunday'
+        ELSE NULL
+    END AS reject_reason
+FROM staged_delta s;
+
+INSERT INTO rej.rej_library_visits (
+    visit_id,
+    student_id,
+    facility_code,
+    visit_date,
+    time_in,
+    recorded_at,
+    reject_reason
+)
+SELECT
+    visit_id,
+    student_id,
+    facility_code,
+    visit_date,
+    time_in,
+    recorded_at,
+    reject_reason
+FROM tmp_lv_classified
+WHERE reject_reason IS NOT NULL;
+
+CREATE TEMP TABLE tmp_lv_clean ON COMMIT DROP AS
+SELECT DISTINCT ON (clean_visit_id)
+    clean_visit_id      AS visit_id,
+    clean_student_id    AS student_id,
+    clean_facility_code AS facility_code,
+    parsed_visit_date   AS visit_date,
+    parsed_time_in      AS time_in,
+    parsed_recorded_at  AS recorded_at
+FROM tmp_lv_classified
+WHERE reject_reason IS NULL
+ORDER BY clean_visit_id, parsed_recorded_at DESC;
+
+CREATE TEMP TABLE tmp_lv_mart_ready ON COMMIT DROP AS
+SELECT
+    c.visit_id,
+    dd.date_key,
+    dd.term_key,
+    ds.student_key,
+    df.facility_key,
+    vc.visit_context_key,
+    c.time_in,
+    c.recorded_at AS source_recorded_at
+FROM tmp_lv_clean c
+JOIN shared.dim_date dd
+  ON dd.full_date = c.visit_date
+JOIN mart.dim_facility df
+  ON df.facility_code = c.facility_code
+ AND df.is_current = TRUE
+JOIN shared.dim_student ds
+  ON ds.student_id = c.student_id
+ AND ds.valid_from <= c.visit_date
+ AND c.visit_date < ds.valid_to
+JOIN mart.dim_visit_context vc
+  ON vc.time_of_day_band = CASE
+        WHEN c.time_in >= TIME '08:00:00' AND c.time_in < TIME '12:00:00' THEN 'Morning'
+        WHEN c.time_in >= TIME '12:00:00' AND c.time_in < TIME '17:00:00' THEN 'Afternoon'
+        WHEN c.time_in >= TIME '17:00:00' AND c.time_in < TIME '20:00:00' THEN 'Evening'
+     END
+ AND vc.day_type = CASE
+        WHEN EXTRACT(ISODOW FROM c.visit_date) = 6 THEN 'Saturday'
+        ELSE 'Weekday'
+     END
+ AND vc.is_exam_week = dd.is_exam_week;
+
+CREATE TEMP TABLE tmp_lv_cdc_stats ON COMMIT DROP AS
+SELECT
+    (SELECT COUNT(*) FROM tmp_lv_delta_raw) AS delta_raw_cnt,
+    (SELECT COUNT(*) FROM tmp_lv_dedup)     AS dedup_cnt,
+    COUNT(*) FILTER (WHERE tgt.visit_id IS NULL)     AS inserted_cnt,
+    COUNT(*) FILTER (WHERE tgt.visit_id IS NOT NULL) AS updated_cnt,
+    (SELECT COUNT(*) FROM tmp_lv_classified WHERE reject_reason IS NOT NULL) AS rejected_cnt
+FROM tmp_lv_mart_ready s
+LEFT JOIN mart.fct_library_attendance tgt
+  ON tgt.visit_id = s.visit_id;
+
+MERGE INTO int.int_library_visits AS tgt
+USING tmp_lv_clean AS src
+   ON tgt.visit_id = src.visit_id
+WHEN MATCHED THEN
+    UPDATE SET
+        student_id    = src.student_id,
+        facility_code = src.facility_code,
+        visit_date    = src.visit_date,
+        time_in       = src.time_in,
+        recorded_at   = src.recorded_at
+WHEN NOT MATCHED THEN
+    INSERT (visit_id, student_id, facility_code, visit_date, time_in, recorded_at)
+    VALUES (src.visit_id, src.student_id, src.facility_code, src.visit_date, src.time_in, src.recorded_at);
+
+MERGE INTO mart.fct_library_attendance AS tgt
+USING tmp_lv_mart_ready AS src
+   ON tgt.visit_id = src.visit_id
+WHEN MATCHED THEN
+    UPDATE SET
+        date_key           = src.date_key,
+        term_key           = src.term_key,
+        student_key        = src.student_key,
+        facility_key       = src.facility_key,
+        visit_context_key  = src.visit_context_key,
+        time_in            = src.time_in,
+        source_recorded_at = src.source_recorded_at
+WHEN NOT MATCHED THEN
+    INSERT (
+        visit_id, date_key, term_key, student_key,
+        facility_key, visit_context_key, time_in, source_recorded_at
+    )
+    VALUES (
+        src.visit_id, src.date_key, src.term_key, src.student_key,
+        src.facility_key, src.visit_context_key, src.time_in, src.source_recorded_at
+    );
+
+UPDATE audit.etl_watermark
+SET last_value = COALESCE((SELECT MAX(recorded_at) FROM tmp_lv_clean), last_value)
+WHERE source_name = 'library_visits';
 
 INSERT INTO audit.load_log (
     source_name,
@@ -543,9 +576,7 @@ FROM tmp_lv_cdc_stats;
 
 COMMIT;
 
--- ----------------------------------------------------------------------------
--- Part D: Post-CDC Watermarks & Corrected Row Proof
--- ----------------------------------------------------------------------------
+-- Part D: Post-CDC watermarks, corrected row proof, and end-to-end reconciliation
 SELECT 'AFTER_CDC' AS checkpoint, source_name, last_value
 FROM audit.etl_watermark
 ORDER BY source_name;
@@ -565,48 +596,46 @@ JOIN shared.dim_date dd   ON f.date_key = dd.date_key
 WHERE df.facility_code = 'LIB-GEN'
   AND dd.full_date = DATE '2026-04-23';
 
--- End-to-End Audit Gate Check (File 01 + File 02)
+WITH audit_counts AS (
+    SELECT
+        'facility_daily' AS entity,
+        (SELECT COUNT(*) FROM src.facility_daily) AS src_rows,
+        (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM src.facility_daily) d) AS distinct_src_rows,
+        (SELECT COUNT(*) FROM mart.fct_facility_day) AS mart_rows,
+        (SELECT COUNT(*) FROM rej.rej_facility_daily) AS rej_rows
+    UNION ALL
+    SELECT
+        'library_visits' AS entity,
+        (SELECT COUNT(*) FROM src.library_visits) AS src_rows,
+        (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM src.library_visits) d) AS distinct_src_rows,
+        (SELECT COUNT(*) FROM mart.fct_library_attendance) AS mart_rows,
+        (SELECT COUNT(*) FROM rej.rej_library_visits) AS rej_rows
+)
 SELECT
-    'facility_daily' AS entity,
-    (SELECT COUNT(*) FROM src.facility_daily) AS src_rows,
-    (SELECT COUNT(*) FROM mart.fct_facility_day) AS mart_rows,
-    (SELECT COUNT(*) FROM rej.rej_facility_daily) AS rej_rows,
-    (SELECT COUNT(*) FROM src.facility_daily) - (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM src.facility_daily) d) AS dup_removed,
-    (SELECT COUNT(*) FROM src.facility_daily)
-      - ((SELECT COUNT(*) FROM mart.fct_facility_day)
-       + (SELECT COUNT(*) FROM rej.rej_facility_daily)
-       + ((SELECT COUNT(*) FROM src.facility_daily) - (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM src.facility_daily) d))) AS gap
-UNION ALL
-SELECT
-    'library_visits',
-    (SELECT COUNT(*) FROM src.library_visits),
-    (SELECT COUNT(*) FROM mart.fct_library_attendance),
-    (SELECT COUNT(*) FROM rej.rej_library_visits),
-    (SELECT COUNT(*) FROM src.library_visits) - (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM src.library_visits) d),
-    (SELECT COUNT(*) FROM src.library_visits)
-      - ((SELECT COUNT(*) FROM mart.fct_library_attendance)
-       + (SELECT COUNT(*) FROM rej.rej_library_visits)
-       + ((SELECT COUNT(*) FROM src.library_visits) - (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM src.library_visits) d)));
+    entity,
+    src_rows,
+    mart_rows,
+    rej_rows,
+    (src_rows - distinct_src_rows) AS dup_removed,
+    src_rows - (mart_rows + rej_rows + (src_rows - distinct_src_rows)) AS gap
+FROM audit_counts;
 
--- ----------------------------------------------------------------------------
--- Part E (Checklist 3.9): Two-Case Idempotent Rerun Check
--- Case 1: Immediate rerun -> 0 candidate rows picked up, 0 changes
--- Case 2: Reset-watermark rerun -> identical row counts and SUM(visits)
--- ----------------------------------------------------------------------------
-
--- Case 1 Check: Pending rows at current watermark (must return 0 and 0)
+-- Part E (Checklist 3.9): Two-case idempotent rerun check
+-- Case 1: Immediate rerun -> 0 pending rows at current watermark
 SELECT
     'CASE_1_IMMEDIATE_RERUN' AS check_case,
     (SELECT COUNT(*)
      FROM src.facility_daily
-     WHERE TRIM(updated_at)::TIMESTAMP > (SELECT last_value FROM audit.etl_watermark WHERE source_name = 'facility_daily')
+     WHERE TRIM(updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
+       AND TRIM(updated_at)::timestamp > (SELECT last_value FROM audit.etl_watermark WHERE source_name = 'facility_daily')
     ) AS pending_facility_daily,
     (SELECT COUNT(*)
      FROM src.library_visits
-     WHERE TRIM(recorded_at)::TIMESTAMP > (SELECT last_value FROM audit.etl_watermark WHERE source_name = 'library_visits')
+     WHERE TRIM(recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
+       AND TRIM(recorded_at)::timestamp > (SELECT last_value FROM audit.etl_watermark WHERE source_name = 'library_visits')
     ) AS pending_library_visits;
 
--- Case 2 Check: Snapshot before reset -> reset watermarks -> re-merge -> compare
+-- Case 2: Reset-watermark rerun -> identical row counts and SUM(visits)
 CREATE TEMP TABLE tmp_rerun_baseline AS
 SELECT
     (SELECT COUNT(*) FROM mart.fct_facility_day)       AS fd_rows_before,
@@ -623,56 +652,114 @@ UPDATE audit.etl_watermark
 SET last_value = TIMESTAMP '2026-05-09 14:21:00'
 WHERE source_name = 'library_visits';
 
--- Re-execute idempotent MERGE for facility_daily
-WITH wm AS (
-    SELECT last_value AS last_wm
-    FROM audit.etl_watermark
-    WHERE source_name = 'facility_daily'
+CREATE TEMP TABLE tmp_rerun_fd_mart ON COMMIT DROP AS
+WITH dedup_fd AS (
+    SELECT DISTINCT * FROM src.facility_daily
+),
+parsed_fd AS (
+    SELECT
+        REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g') AS facility_code,
+        CASE
+            WHEN TRIM(d.usage_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$'
+             AND (
+                 SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('01','03','05','07','08','10','12')
+                 OR (SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= 30)
+                 OR (
+                     SUBSTRING(TRIM(d.usage_date), 6, 2) = '02'
+                     AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(TRIM(d.usage_date), 'YYYY-MM-DD')
+            WHEN TRIM(d.usage_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}$'
+             AND (
+                 SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('01','03','05','07','08','10','12')
+                 OR (SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= 30)
+                 OR (
+                     SUBSTRING(TRIM(d.usage_date), 1, 2) = '02'
+                     AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(TRIM(d.usage_date), 'MM/DD/YYYY')
+            WHEN TRIM(d.usage_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}$'
+             AND (
+                 LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
+                 OR (LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= 30)
+                 OR (
+                     LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) = 'feb'
+                     AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(INITCAP(TRIM(d.usage_date)), 'DD-Mon-YYYY')
+            ELSE NULL
+        END AS usage_date,
+        TRIM(d.visits) AS raw_visits,
+        COALESCE(NULLIF(TRIM(d.bookings), ''), '0') AS raw_bookings,
+        TRIM(d.hours_open) AS raw_hours_open,
+        TRIM(d.peak_occupancy) AS raw_peak_occupancy,
+        CASE
+            WHEN TRIM(d.updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
+            THEN TRIM(d.updated_at)::timestamp
+            ELSE NULL
+        END AS source_updated_at
+    FROM dedup_fd d
 ),
 clean_latest AS (
-    SELECT DISTINCT ON (
-        REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g'),
-        pg_temp.safe_parse_date(d.usage_date)
-    )
-        REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g') AS facility_code,
-        pg_temp.safe_parse_date(d.usage_date) AS usage_date,
-        TRIM(d.visits)::INTEGER AS visits,
-        COALESCE(NULLIF(TRIM(d.bookings), ''), '0')::INTEGER AS bookings,
-        TRIM(d.hours_open)::NUMERIC(5,2) AS hours_open,
-        TRIM(d.peak_occupancy)::INTEGER AS peak_occupancy,
-        TRIM(d.updated_at)::TIMESTAMP AS source_updated_at
-    FROM (SELECT DISTINCT * FROM src.facility_daily) d
+    SELECT DISTINCT ON (p.facility_code, p.usage_date)
+        p.facility_code,
+        p.usage_date,
+        p.raw_visits::integer AS visits,
+        p.raw_bookings::integer AS bookings,
+        p.raw_hours_open::numeric(5,2) AS hours_open,
+        p.raw_peak_occupancy::integer AS peak_occupancy,
+        p.source_updated_at
+    FROM parsed_fd p
     JOIN int.int_facilities f
-      ON f.facility_code = REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g')
-    CROSS JOIN wm
-    WHERE TRIM(d.updated_at)::TIMESTAMP > wm.last_wm
-      AND pg_temp.safe_parse_date(d.usage_date) IS NOT NULL
-      AND EXTRACT(ISODOW FROM pg_temp.safe_parse_date(d.usage_date)) <> 7
-      AND TRIM(d.visits) ~ '^-?[0-9]+$'
-      AND TRIM(d.visits)::INTEGER >= 0
+      ON f.facility_code = p.facility_code
+    CROSS JOIN (
+        SELECT last_value AS last_wm
+        FROM audit.etl_watermark
+        WHERE source_name = 'facility_daily'
+    ) wm
+    WHERE p.source_updated_at IS NOT NULL
+      AND p.source_updated_at > wm.last_wm
+      AND p.usage_date IS NOT NULL
+      AND EXTRACT(ISODOW FROM p.usage_date) <> 7
+      AND p.raw_visits ~ '^[0-9]+$'
+      AND p.raw_bookings ~ '^[0-9]+$'
+      AND p.raw_hours_open ~ '^[0-9]+(\.[0-9]+)?$'
+      AND p.raw_hours_open::numeric > 0
+      AND p.raw_peak_occupancy ~ '^[0-9]+$'
       AND NOT ((f.facility_type = 'LIBRARY' OR f.facility_code LIKE 'LIB-%')
-               AND COALESCE(NULLIF(TRIM(d.bookings), ''), '0')::INTEGER > 0)
-    ORDER BY
-        REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g'),
-        pg_temp.safe_parse_date(d.usage_date),
-        TRIM(d.updated_at)::TIMESTAMP DESC
-),
-mart_source AS (
-    SELECT
-        df.facility_key,
-        dd.date_key,
-        dd.term_key,
-        c.visits,
-        c.bookings,
-        c.hours_open,
-        c.peak_occupancy,
-        c.source_updated_at
-    FROM clean_latest c
-    JOIN mart.dim_facility df ON df.facility_code = c.facility_code AND df.is_current = TRUE
-    JOIN shared.dim_date dd   ON dd.full_date = c.usage_date
+               AND p.raw_bookings::integer > 0)
+    ORDER BY p.facility_code, p.usage_date, p.source_updated_at DESC
 )
+SELECT
+    df.facility_key,
+    dd.date_key,
+    dd.term_key,
+    c.visits,
+    c.bookings,
+    c.hours_open,
+    c.peak_occupancy,
+    c.source_updated_at
+FROM clean_latest c
+JOIN mart.dim_facility df ON df.facility_code = c.facility_code AND df.is_current = TRUE
+JOIN shared.dim_date dd   ON dd.full_date = c.usage_date;
+
 MERGE INTO mart.fct_facility_day AS tgt
-USING mart_source AS src
+USING tmp_rerun_fd_mart AS src
    ON tgt.facility_key = src.facility_key
   AND tgt.date_key     = src.date_key
 WHEN MATCHED AND (
@@ -694,58 +781,125 @@ WHEN NOT MATCHED THEN
     INSERT (facility_key, date_key, term_key, visits, bookings, hours_open, peak_occupancy, source_updated_at)
     VALUES (src.facility_key, src.date_key, src.term_key, src.visits, src.bookings, src.hours_open, src.peak_occupancy, src.source_updated_at);
 
--- Re-execute idempotent MERGE for library_visits
-WITH wm AS (
-    SELECT last_value AS last_wm
-    FROM audit.etl_watermark
-    WHERE source_name = 'library_visits'
+CREATE TEMP TABLE tmp_rerun_lv_mart ON COMMIT DROP AS
+WITH dedup_lv AS (
+    SELECT DISTINCT * FROM src.library_visits
 ),
-clean_latest AS (
-    SELECT DISTINCT ON (TRIM(d.visit_id))
+parsed_lv AS (
+    SELECT
         TRIM(d.visit_id) AS visit_id,
         UPPER(TRIM(d.student_id)) AS student_id,
         REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g') AS facility_code,
-        pg_temp.safe_parse_date(d.visit_date) AS visit_date,
-        pg_temp.safe_parse_time(d.time_in) AS time_in,
-        TRIM(d.recorded_at)::TIMESTAMP AS source_recorded_at
-    FROM (SELECT DISTINCT * FROM src.library_visits) d
-    JOIN int.int_facilities f
-      ON f.facility_code = REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g')
-    CROSS JOIN wm
-    WHERE TRIM(d.recorded_at)::TIMESTAMP > wm.last_wm
-      AND pg_temp.safe_parse_date(d.visit_date) IS NOT NULL
-      AND pg_temp.safe_parse_time(d.time_in) IS NOT NULL
-      AND EXTRACT(ISODOW FROM pg_temp.safe_parse_date(d.visit_date)) <> 7
-      AND EXISTS (SELECT 1 FROM shared.dim_student ds WHERE ds.student_id = UPPER(TRIM(d.student_id)))
-    ORDER BY TRIM(d.visit_id), TRIM(d.recorded_at)::TIMESTAMP DESC
+        CASE
+            WHEN TRIM(d.visit_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$'
+             AND (
+                 SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('01','03','05','07','08','10','12')
+                 OR (SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= 30)
+                 OR (
+                     SUBSTRING(TRIM(d.visit_date), 6, 2) = '02'
+                     AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(TRIM(d.visit_date), 'YYYY-MM-DD')
+            WHEN TRIM(d.visit_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}$'
+             AND (
+                 SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('01','03','05','07','08','10','12')
+                 OR (SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= 30)
+                 OR (
+                     SUBSTRING(TRIM(d.visit_date), 1, 2) = '02'
+                     AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(TRIM(d.visit_date), 'MM/DD/YYYY')
+            WHEN TRIM(d.visit_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}$'
+             AND (
+                 LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
+                 OR (LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= 30)
+                 OR (
+                     LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) = 'feb'
+                     AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= CASE
+                         WHEN (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 4 = 0
+                           AND (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 400 = 0))
+                         THEN 29 ELSE 28
+                     END
+                 )
+             )
+            THEN to_date(INITCAP(TRIM(d.visit_date)), 'DD-Mon-YYYY')
+            ELSE NULL
+        END AS visit_date,
+        CASE
+            WHEN TRIM(d.time_in) ~ '^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
+            THEN TRIM(d.time_in)::time
+            ELSE NULL
+        END AS time_in,
+        CASE
+            WHEN TRIM(d.recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
+            THEN TRIM(d.recorded_at)::timestamp
+            ELSE NULL
+        END AS source_recorded_at
+    FROM dedup_lv d
 ),
-mart_source AS (
-    SELECT
-        c.visit_id,
-        dd.date_key,
-        dd.term_key,
-        ds.student_key,
-        df.facility_key,
-        vc.visit_context_key,
-        c.time_in,
-        c.source_recorded_at
-    FROM clean_latest c
-    JOIN shared.dim_date dd     ON dd.full_date = c.visit_date
-    JOIN mart.dim_facility df   ON df.facility_code = c.facility_code AND df.is_current = TRUE
-    JOIN shared.dim_student ds  ON ds.student_id = c.student_id
-                               AND ds.valid_from <= c.visit_date
-                               AND c.visit_date < ds.valid_to
-    JOIN mart.dim_visit_context vc
-      ON vc.time_of_day_band = CASE
-            WHEN c.time_in >= TIME '08:00:00' AND c.time_in < TIME '12:00:00' THEN 'Morning'
-            WHEN c.time_in >= TIME '12:00:00' AND c.time_in < TIME '17:00:00' THEN 'Afternoon'
-            WHEN c.time_in >= TIME '17:00:00' AND c.time_in < TIME '20:00:00' THEN 'Evening'
-         END
-     AND vc.day_type = CASE WHEN EXTRACT(ISODOW FROM c.visit_date) = 6 THEN 'Saturday' ELSE 'Weekday' END
-     AND vc.is_exam_week = dd.is_exam_week
+clean_latest AS (
+    SELECT DISTINCT ON (p.visit_id)
+        p.visit_id,
+        p.student_id,
+        p.facility_code,
+        p.visit_date,
+        p.time_in,
+        p.source_recorded_at
+    FROM parsed_lv p
+    JOIN int.int_facilities f
+      ON f.facility_code = p.facility_code
+    CROSS JOIN (
+        SELECT last_value AS last_wm
+        FROM audit.etl_watermark
+        WHERE source_name = 'library_visits'
+    ) wm
+    WHERE COALESCE(p.visit_id, '') <> ''
+      AND p.source_recorded_at IS NOT NULL
+      AND p.source_recorded_at > wm.last_wm
+      AND p.visit_date IS NOT NULL
+      AND p.time_in IS NOT NULL
+      AND p.time_in >= TIME '08:00:00'
+      AND p.time_in < TIME '20:00:00'
+      AND EXTRACT(ISODOW FROM p.visit_date) <> 7
+      AND EXISTS (SELECT 1 FROM shared.dim_student ds WHERE ds.student_id = p.student_id)
+    ORDER BY p.visit_id, p.source_recorded_at DESC
 )
+SELECT
+    c.visit_id,
+    dd.date_key,
+    dd.term_key,
+    ds.student_key,
+    df.facility_key,
+    vc.visit_context_key,
+    c.time_in,
+    c.source_recorded_at
+FROM clean_latest c
+JOIN shared.dim_date dd     ON dd.full_date = c.visit_date
+JOIN mart.dim_facility df   ON df.facility_code = c.facility_code AND df.is_current = TRUE
+JOIN shared.dim_student ds  ON ds.student_id = c.student_id
+                           AND ds.valid_from <= c.visit_date
+                           AND c.visit_date < ds.valid_to
+JOIN mart.dim_visit_context vc
+  ON vc.time_of_day_band = CASE
+        WHEN c.time_in >= TIME '08:00:00' AND c.time_in < TIME '12:00:00' THEN 'Morning'
+        WHEN c.time_in >= TIME '12:00:00' AND c.time_in < TIME '17:00:00' THEN 'Afternoon'
+        WHEN c.time_in >= TIME '17:00:00' AND c.time_in < TIME '20:00:00' THEN 'Evening'
+     END
+ AND vc.day_type = CASE WHEN EXTRACT(ISODOW FROM c.visit_date) = 6 THEN 'Saturday' ELSE 'Weekday' END
+ AND vc.is_exam_week = dd.is_exam_week;
+
 MERGE INTO mart.fct_library_attendance AS tgt
-USING mart_source AS src
+USING tmp_rerun_lv_mart AS src
    ON tgt.visit_id = src.visit_id
 WHEN MATCHED AND (
        tgt.date_key           IS DISTINCT FROM src.date_key
@@ -768,18 +922,17 @@ WHEN NOT MATCHED THEN
     INSERT (visit_id, date_key, term_key, student_key, facility_key, visit_context_key, time_in, source_recorded_at)
     VALUES (src.visit_id, src.date_key, src.term_key, src.student_key, src.facility_key, src.visit_context_key, src.time_in, src.source_recorded_at);
 
--- Restore watermarks to post-File-02 high-water marks
 UPDATE audit.etl_watermark
-SET last_value = (SELECT MAX(updated_at) FROM int.int_facility_daily)
+SET last_value = COALESCE((SELECT MAX(updated_at) FROM int.int_facility_daily), last_value)
 WHERE source_name = 'facility_daily';
 
 UPDATE audit.etl_watermark
-SET last_value = (SELECT MAX(recorded_at) FROM int.int_library_visits)
+SET last_value = COALESCE((SELECT MAX(recorded_at) FROM int.int_library_visits), last_value)
 WHERE source_name = 'library_visits';
 
 COMMIT;
 
--- Assert Case 2 Idempotency: Row counts and SUM(visits) must match 100%
+-- Assert Case 2 idempotency: row counts and SUM(visits) must match baseline identically
 SELECT
     'CASE_2_RESET_WM_RERUN' AS check_case,
     b.fd_rows_before,

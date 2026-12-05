@@ -1,18 +1,14 @@
--- ============================================================================
--- File: sql/02_load_mart.sql
--- Branch: feat/02-etl-pipeline
--- Covers: Checklist 3.3 (Dimension & Fact Loads + Zero Missing/Orphan Keys)
--- ============================================================================
+-- Group 6: Library and facilities use
+-- Idempotently loads mart.dim_facility, mart.fct_facility_day, and
+-- mart.fct_library_attendance, initializes audit.etl_watermark, and verifies
+-- Checklist 3.3 zero-NULL and zero-orphan foreign key integrity.
 
 \set ON_ERROR_STOP on
 
 BEGIN;
 
--- ----------------------------------------------------------------------------
 -- Step 1: Load mart.dim_facility idempotently (no duplicates on rerun)
 -- Type 1 on facility_name and building; Type 2 on capacity and facility_type
--- ----------------------------------------------------------------------------
--- 1A. Expire current row when Type 2 attributes (capacity, facility_type) change
 UPDATE mart.dim_facility AS tgt
 SET valid_to   = CURRENT_DATE,
     is_current = FALSE
@@ -24,7 +20,6 @@ WHERE tgt.facility_code = src.facility_code
     OR tgt.facility_type IS DISTINCT FROM src.facility_type
   );
 
--- 1B. Update Type 1 attributes in place or insert new current rows
 MERGE INTO mart.dim_facility AS tgt
 USING int.int_facilities AS src
    ON tgt.facility_code = src.facility_code
@@ -62,10 +57,8 @@ WHEN NOT MATCHED THEN
         TRUE
     );
 
--- ----------------------------------------------------------------------------
 -- Step 2: Load mart.fct_facility_day (1,713 rows on File 01)
 -- Joins mart.dim_facility (current row) and shared.dim_date (date_key, term_key)
--- ----------------------------------------------------------------------------
 WITH prepared_fd AS (
     SELECT
         df.facility_key,
@@ -124,10 +117,8 @@ WHEN NOT MATCHED THEN
         src.source_updated_at
     );
 
--- ----------------------------------------------------------------------------
 -- Step 3: Load mart.fct_library_attendance (6,714 rows on File 01)
 -- Temporal SCD2 join on shared.dim_student + 12-row mart.dim_visit_context
--- ----------------------------------------------------------------------------
 WITH prepared_lv AS (
     SELECT
         lv.visit_id,
@@ -202,21 +193,17 @@ WHEN NOT MATCHED THEN
         src.source_recorded_at
     );
 
--- ----------------------------------------------------------------------------
 -- Step 4: Save initial TIMESTAMP watermarks in audit.etl_watermark
--- Targets:
---   facility_daily -> 2026-05-09 21:00:00
---   library_visits -> 2026-05-09 14:21:00
--- ----------------------------------------------------------------------------
+-- Expected File 01 watermarks: facility_daily = 2026-05-09 21:00:00, library_visits = 2026-05-09 14:21:00
 MERGE INTO audit.etl_watermark AS tgt
 USING (
     SELECT
-        'facility_daily'::TEXT AS source_name,
+        'facility_daily'::text AS source_name,
         MAX(updated_at)        AS last_value
     FROM int.int_facility_daily
     UNION ALL
     SELECT
-        'library_visits'::TEXT AS source_name,
+        'library_visits'::text AS source_name,
         MAX(recorded_at)       AS last_value
     FROM int.int_library_visits
 ) AS src
@@ -229,20 +216,20 @@ WHEN NOT MATCHED THEN
 
 COMMIT;
 
--- ----------------------------------------------------------------------------
--- Step 5 (Checklist 3.3): Zero NULL keys & zero orphan foreign keys check
--- ----------------------------------------------------------------------------
+-- Step 5 (Checklist 3.3): Zero NULL keys and zero orphan foreign keys check
 SELECT
     'mart.fct_facility_day' AS fact_table,
     COUNT(*) AS total_rows,
     COUNT(*) FILTER (WHERE f.facility_key IS NULL OR f.date_key IS NULL OR f.term_key IS NULL) AS null_key_rows,
     COUNT(*) FILTER (WHERE df.facility_key IS NULL) AS orphan_facility_keys,
     COUNT(*) FILTER (WHERE dd.date_key IS NULL)     AS orphan_date_keys,
+    COUNT(*) FILTER (WHERE dt.term_key IS NULL)     AS orphan_term_keys,
     0 AS orphan_student_keys,
     0 AS orphan_context_keys
 FROM mart.fct_facility_day f
 LEFT JOIN mart.dim_facility df ON f.facility_key = df.facility_key
 LEFT JOIN shared.dim_date dd   ON f.date_key = dd.date_key
+LEFT JOIN shared.dim_term dt   ON f.term_key = dt.term_key
 
 UNION ALL
 
@@ -258,11 +245,13 @@ SELECT
     ) AS null_key_rows,
     COUNT(*) FILTER (WHERE df.facility_key IS NULL)      AS orphan_facility_keys,
     COUNT(*) FILTER (WHERE dd.date_key IS NULL)          AS orphan_date_keys,
+    COUNT(*) FILTER (WHERE dt.term_key IS NULL)          AS orphan_term_keys,
     COUNT(*) FILTER (WHERE ds.student_key IS NULL)       AS orphan_student_keys,
     COUNT(*) FILTER (WHERE vc.visit_context_key IS NULL) AS orphan_context_keys
 FROM mart.fct_library_attendance a
 LEFT JOIN mart.dim_facility df      ON a.facility_key = df.facility_key
 LEFT JOIN shared.dim_date dd        ON a.date_key = dd.date_key
+LEFT JOIN shared.dim_term dt        ON a.term_key = dt.term_key
 LEFT JOIN shared.dim_student ds     ON a.student_key = ds.student_key
 LEFT JOIN mart.dim_visit_context vc ON a.visit_context_key = vc.visit_context_key;
 
