@@ -1,6 +1,6 @@
 # TEDW office pack: Library and facilities use
 
-CSELEC1C Data Warehousing · Course Project: Thomasian Enterprise Data Warehouse · assigned to **Project Group 1**
+CSELEC1C Data Warehousing · Course Project: Thomasian Enterprise Data Warehouse · assigned to **Project Group 6**
 
 Everything your group needs to build this office's data mart is in this folder. Make a new GitHub repository
 for your group, copy this folder into it, and work there. The data is practice data made for this course.
