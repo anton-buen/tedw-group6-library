@@ -1,14 +1,22 @@
-# Runbook (template, one page)
+# Operational Runbook — Group 6 (Library and Facilities Use)
 
-| Situation | What to do | Command or file |
-|---|---|---|
-| First load on a fresh laptop | | |
-| A new change file arrives | | |
-| A test fails or the freshness alert fires | | |
-| The load stopped halfway | | |
-| Run the whole load again safely | | |
-| Take a backup | | |
-| Restore after a table is lost | | |
-| The source adds or renames a column | | |
+| Situation                                     | What to do                                                                                                                                                                    | Command or file                                                                                                  |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| **First load on a fresh laptop**              | Create database `tedw` and execute shared dimensions, source extract, schema DDL, ETL load, DQ tests, metric view, and RLS scripts in exact numerical order.                  | `createdb tedw` then `psql -d tedw -f <script>` (`shared/01` → `source/01` → `sql/00` to `sql/07`)               |
+| **A new change file arrives**                 | Check current `audit.etl_watermark`, apply the incremental source script once, run CDC merge, and verify post-load audit reconciliation and DQ tests.                         | `psql -d tedw -f source/02_library_changes.sql` → `sql/04_incremental_cdc.sql` → `sql/03_dq_tests_and_audit.sql` |
+| **A test fails or the freshness alert fires** | Query `audit.test_result` (`failing_rows > 0`), `audit.alert`, and `rej.*` grouped by `reject_reason`. Hold downstream reports and notify the Data Steward / facility office. | `psql -d tedw -f sql/03_dq_tests_and_audit.sql`                                                                  |
+| **The load stopped halfway**                  | Confirm PostgreSQL rolled back the failed `BEGIN...COMMIT` block and verify `audit.etl_watermark` did not advance. Fix the root cause and rerun the failed script.            | `SELECT * FROM audit.etl_watermark;` then rerun `psql -d tedw -f <failed_script.sql>`                            |
+| **Run the whole load again safely**           | Re-execute the idempotent ETL and DQ scripts (`ON CONFLICT` / `MERGE` prevents duplicates) and verify row counts and `SUM(visits)` match prior totals.                        | `psql -d tedw -f sql/02_etl_load.sql` → `psql -d tedw -f sql/03_dq_tests_and_audit.sql`                          |
+| **Take a backup**                             | Export global roles/permissions (`pg_dumpall -g`) and a compressed custom-format dump (`pg_dump -Fc`) of `tedw` before major changes.                                         | `pg_dumpall -g -f globals.sql` and `pg_dump -Fc -d tedw -f tedw_backup.dump`                                     |
+| **Restore after a table is lost**             | Restore the database objects and data from the `.dump` archive, re-verify dependent views (`mart.v_facility_usage`) and RLS policies, and reconcile row totals.               | `pg_restore --clean --if-exists -d tedw tedw_backup.dump`                                                        |
+| **The source adds or renames a column**       | Run the `information_schema.columns` check to detect schema drift, update `stg`/`int`/`mart` DDL and ETL mappings via a reviewed PR, and retest.                              | Schema check query in `sql/04_incremental_cdc.sql`                                                               |
 
-**Who to call:** the role that owns each step, and one backup person.
+### Who to Call (Owner & Backup per Step)
+
+| Area                                      | Primary Owner                            | Backup Contact                           |
+| ----------------------------------------- | ---------------------------------------- | ---------------------------------------- |
+| **Schema, Star Model & ADR**              | Antonio Buenafe (Data Architect)         | Marc Stephen Pangan (ETL Engineer)       |
+| **Staging, Loads, CDC & Reruns**          | Marc Stephen Pangan (ETL Engineer)       | Antonio Buenafe (Data Architect)         |
+| **DQ Tests, Alerts, Rejects & RLS**       | Althea Kate Fian (Data Steward)          | Antonio Buenafe (Data Architect)         |
+| **Performance Tuning, Backups & Restore** | Dwayne Anthony Ilano (Performance Tuner) | Althea Kate Fian (Data Steward)          |
+| **Analytical SQL & Governed Metric View** | Andrei Cupalao (Query Analyst)           | Dwayne Anthony Ilano (Performance Tuner) |
