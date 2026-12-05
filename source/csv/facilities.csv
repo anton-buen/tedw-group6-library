@@ -1,0 +1,9 @@
+facility_code,facility_name,facility_type,capacity,building
+LIB-GEN,General Reference,LIBRARY,180,Central Library
+LIB-SCI,Science and Technology,LIBRARY,120,Central Library
+LIB-HUM,Humanities,LIBRARY,100,Central Library
+LIB-PER,Periodicals,LIBRARY,60,Central Library
+LIB-COM,Learning Commons,LIBRARY,150,Central Library
+RM-D01,Discussion Room 1,ROOM,10,Central Library
+RM-D02,Discussion Room 2,ROOM,10,Central Library
+LAB-C01,Open Computer Lab,LAB,40,CCS Building
