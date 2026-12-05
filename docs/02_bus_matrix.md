@@ -10,7 +10,8 @@ every dimension your fact table uses, and add your own dimensions in the last co
 | Billing and payments (Student Accounts) | | | | | | | | | |
 | LMS activity (LMS) | | | | | | | | | |
 | Admissions and scholarships (Admissions) | | | | | | | | | |
-| Facility use (Library) | | | | | | | | | |
+| Facility use (Library) | fct_facility_day | X | X | | | | | | dim_facility |
+| Facility attendance (Library) | fct_library_attendance | X | X | X | X | X | | | dim_facility, dim_visit_context, visit_id (degenerate) |
 | Retail sales (Campus Store case study) | fct_sales | X | X | | | | | | dim_branch, dim_product, dim_customer |
 
 `dim_program` and `dim_college` are reached through `dim_student` (a student belongs to a program, a program to a college).
@@ -32,3 +33,11 @@ could break, one question about the grain, one about a dimension, and one sugges
 
 Send your star schema diagram to the group that reviews you through Canvas Inbox, early enough for them to write the
 critique before the submission date. Put the critique you wrote, and the one you received, in your PDF.
+
+### Group 6 critique exchange
+
+**Critique written for Project Group 1 (Registrar):**
+*(Pending star schema from Group 1.)*
+
+**Critique received from Project Group 5 (LMS):**
+*(Pending critique from Group 5.)*
