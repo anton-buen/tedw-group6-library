@@ -30,7 +30,7 @@
 
 ## 2.1 Fact table grain and type
 
-- **`mart.fct_facility_day` (Periodic snapshot):** One row per facility per open day (Monday to Saturday in term time), storing `visits`, `bookings`, `hours_open`, and `peak_occupancy`.
+- **`mart.fct_facility_day` (Periodic snapshot):** One row per facility per open day (Monday to Saturday in term time), storing additive daily counts (`visits`, `bookings`, `hours_open`) and semi-additive `peak_occupancy` (aggregated across dates with `MAX` or `AVG`, never summed).
 - **`mart.fct_library_attendance` (Factless fact):** One row per valid student gate tap at a facility, with no numeric measure (usage is measured by counting rows) and `visit_id` kept in the fact row as a degenerate dimension.
 
 ## 2.2 Star schema diagram
