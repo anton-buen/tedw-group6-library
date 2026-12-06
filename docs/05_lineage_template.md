@@ -18,5 +18,5 @@ flowchart LR
 
 ### Key Control Checkpoints
 
-- **Incremental Watermark (`audit.etl_watermark`):** Checked and updated during the `stg` → `int` transformation (`sql/02_etl_load.sql` / `sql/04_incremental_cdc.sql`) so only new or updated rows since `last_value` are merged into `mart`.
-- **Data-Quality & Audit Gates (`sql/03_dq_tests_and_audit.sql`):** Executed immediately after loading `mart` to reconcile `src` = `loaded + rejected + duplicates`, run all 5 DQ test dimensions into `audit.test_result`, and raise freshness alerts in `audit.alert`.
+- **Incremental Watermark (`audit.etl_watermark`):** Initialized during the initial load (`sql/01_stage_and_clean.sql` and `sql/02_load_mart.sql`) and checked/advanced during incremental runs (`sql/04_incremental_cdc.sql`) so only new or updated rows since `last_value` are merged into `mart`.
+- **Data-Quality & Audit Totals (`sql/03_dq_tests_and_audit.sql`):** Executed immediately after loading `mart` to reconcile `src` = `loaded + rejected + duplicates`, run all 5 DQ test dimensions into `audit.test_result`, and raise freshness alerts in `audit.alert`.

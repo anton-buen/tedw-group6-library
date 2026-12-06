@@ -11,23 +11,27 @@ BEGIN;
 TRUNCATE TABLE audit.test_result;
 TRUNCATE TABLE audit.alert;
 
--- ============================================================================
--- 1. FIVE DATA QUALITY TEST DIMENSIONS -> audit.test_result
--- ============================================================================
+-- 1. Five data quality test dimensions -> audit.test_result
 
--- Dimension 1: COMPLETENESS
+-- Dimension 1: completeness
 -- Rule: Every active facility must have 1 daily row for every open day
--- (Monday to Saturday) within the active term date range up to load date (2026-05-10).
+-- (Monday to Saturday) within the active term date range up to the mart high-water date.
 INSERT INTO audit.test_result (test, dimension, failing_rows)
+WITH mart_hwm AS (
+    SELECT MAX(dd2.full_date) AS max_date
+    FROM mart.fct_facility_day f2
+    JOIN shared.dim_date dd2 ON dd2.date_key = f2.date_key
+)
 SELECT
     'completeness_facility_open_days' AS test,
-    'Completeness' AS dimension,
+    'completeness' AS dimension,
     COUNT(*)::integer AS failing_rows
 FROM mart.dim_facility df
 CROSS JOIN shared.dim_date dd
+CROSS JOIN mart_hwm h
 WHERE df.is_current = true
   AND dd.term_key IN (SELECT DISTINCT term_key FROM mart.fct_facility_day)
-  AND dd.full_date <= DATE '2026-05-10'
+  AND dd.full_date <= h.max_date
   AND EXTRACT(ISODOW FROM dd.full_date) BETWEEN 1 AND 6 -- Monday (1) to Saturday (6)
   AND NOT EXISTS (
       SELECT 1
@@ -36,12 +40,12 @@ WHERE df.is_current = true
         AND f.date_key = dd.date_key
   );
 
--- Dimension 2: VALIDITY
+-- Dimension 2: validity
 -- Rule: Non-negative counts, valid open hours (> 0), and bookings = 0 for LIBRARY facilities.
 INSERT INTO audit.test_result (test, dimension, failing_rows)
 SELECT
     'validity_daily_measures_and_library_bookings' AS test,
-    'Validity' AS dimension,
+    'validity' AS dimension,
     COUNT(*)::integer AS failing_rows
 FROM mart.fct_facility_day f
 JOIN mart.dim_facility df ON df.facility_key = f.facility_key
@@ -51,13 +55,13 @@ WHERE f.visits < 0
    OR f.peak_occupancy < 0
    OR (df.facility_type = 'LIBRARY' AND f.bookings <> 0);
 
--- Dimension 3: UNIQUENESS
+-- Dimension 3: uniqueness
 -- Rule: No duplicate (facility_key, date_key) in fct_facility_day
 -- and no duplicate visit_id in fct_library_attendance.
 INSERT INTO audit.test_result (test, dimension, failing_rows)
 SELECT
     'uniqueness_fact_natural_keys' AS test,
-    'Uniqueness' AS dimension,
+    'uniqueness' AS dimension,
     (
         COALESCE((
             SELECT COUNT(*) FROM (
@@ -78,7 +82,7 @@ SELECT
         ), 0)
     )::integer AS failing_rows;
 
--- Dimension 4: CONSISTENCY
+-- Dimension 4: consistency
 -- Rule: Total gate visits (fct_facility_day.visits) must be >= student ID-tap visits
 -- (COUNT in fct_library_attendance) for the same facility and date.
 INSERT INTO audit.test_result (test, dimension, failing_rows)
@@ -89,7 +93,7 @@ WITH tap_counts AS (
 )
 SELECT
     'consistency_gate_visits_ge_student_taps' AS test,
-    'Consistency' AS dimension,
+    'consistency' AS dimension,
     COUNT(*)::integer AS failing_rows
 FROM mart.fct_facility_day f
 JOIN tap_counts tc
@@ -97,11 +101,16 @@ JOIN tap_counts tc
  AND tc.date_key = f.date_key
 WHERE f.visits < tc.student_taps;
 
--- Dimension 5: FRESHNESS
+-- Dimension 5: freshness
 -- Rule: A facility whose newest daily row is more than 2 days older than
--- the load date (2026-05-10) is stale (i.e., latest_date < 2026-05-08).
+-- the mart high-water date is stale.
 INSERT INTO audit.test_result (test, dimension, failing_rows)
-WITH facility_latest AS (
+WITH mart_hwm AS (
+    SELECT MAX(dd2.full_date) AS max_date
+    FROM mart.fct_facility_day f2
+    JOIN shared.dim_date dd2 ON dd2.date_key = f2.date_key
+),
+facility_latest AS (
     SELECT
         df.facility_code,
         MAX(dd.full_date) AS latest_usage_date
@@ -113,36 +122,39 @@ WITH facility_latest AS (
 )
 SELECT
     'freshness_max_2_days_lag' AS test,
-    'Freshness' AS dimension,
+    'freshness' AS dimension,
     COUNT(*)::integer AS failing_rows
-FROM facility_latest
-WHERE latest_usage_date IS NULL
-   OR latest_usage_date < (DATE '2026-05-10' - INTERVAL '2 days');
+FROM facility_latest fl
+CROSS JOIN mart_hwm h
+WHERE fl.latest_usage_date IS NULL
+   OR fl.latest_usage_date < (h.max_date - INTERVAL '2 days');
 
--- ============================================================================
--- 2. FRESHNESS ALERTS -> audit.alert
--- ============================================================================
+-- 2. Freshness alerts -> audit.alert
 INSERT INTO audit.alert (rule, detail)
+WITH mart_hwm AS (
+    SELECT MAX(dd2.full_date) AS max_date
+    FROM mart.fct_facility_day f2
+    JOIN shared.dim_date dd2 ON dd2.date_key = f2.date_key
+)
 SELECT
-    'STALE_FACILITY_DATA' AS rule,
+    'freshness' AS rule,
     'Facility ' || df.facility_code || ' (' || df.facility_name || ') latest data is '
         || COALESCE(MAX(dd.full_date)::text, 'NONE')
-        || ' (> 2 days behind load date 2026-05-10)' AS detail
+        || ' (> 2 days behind mart max date ' || h.max_date::text || ')' AS detail
 FROM mart.dim_facility df
+CROSS JOIN mart_hwm h
 LEFT JOIN mart.fct_facility_day f ON f.facility_key = df.facility_key
 LEFT JOIN shared.dim_date dd ON dd.date_key = f.date_key
 WHERE df.is_current = true
-GROUP BY df.facility_code, df.facility_name
+GROUP BY df.facility_code, df.facility_name, h.max_date
 HAVING MAX(dd.full_date) IS NULL
-    OR MAX(dd.full_date) < (DATE '2026-05-10' - INTERVAL '2 days');
+    OR MAX(dd.full_date) < (h.max_date - INTERVAL '2 days');
 
 COMMIT;
 
--- ============================================================================
--- 3. EVIDENCE REPORT OUTPUT QUERIES (Sections 3.4, 3.5, 3.6)
--- ============================================================================
+-- 3. Evidence report output queries (Sections 3.4, 3.5, 3.6)
 
-\echo '=== SECTION 3.4: LOAD AUDIT LOG & RECONCILIATION ==='
+\echo '=== SECTION 3.4: LOAD AUDIT LOG ==='
 SELECT
     load_id,
     source_name,
@@ -156,15 +168,107 @@ SELECT
     (source_rows - (loaded_rows + rejected_rows + duplicates_removed)) AS variance
 FROM audit.load_log
 ORDER BY load_id;
+\echo '=== SECTION 3.4: LIVE SOURCE-TO-MART AUDIT TOTALS (ROW COUNTS & VISITS SUM) ==='
+WITH fd_counts AS (
+    SELECT
+        'facility_daily (rows)' AS metric,
+        (SELECT COUNT(*) FROM src.facility_daily)::bigint AS source,
+        (SELECT COUNT(*) FROM mart.fct_facility_day)::bigint AS loaded,
+        (SELECT COUNT(*) FROM rej.rej_facility_daily)::bigint AS rejected,
+        (
+            (SELECT COUNT(*) FROM src.facility_daily)
+            - (SELECT COUNT(*) FROM rej.rej_facility_daily)
+            - (SELECT COUNT(*) FROM int.int_facility_daily)
+        )::bigint AS duplicates
+),
+lv_counts AS (
+    SELECT
+        'library_visits (rows)' AS metric,
+        (SELECT COUNT(*) FROM src.library_visits)::bigint AS source,
+        (SELECT COUNT(*) FROM mart.fct_library_attendance)::bigint AS loaded,
+        (SELECT COUNT(*) FROM rej.rej_library_visits)::bigint AS rejected,
+        (
+            (SELECT COUNT(*) FROM src.library_visits)
+            - (SELECT COUNT(*) FROM rej.rej_library_visits)
+            - (SELECT COUNT(*) FROM int.int_library_visits)
+        )::bigint AS duplicates
+),
+fd_visits AS (
+    SELECT
+        'facility_daily (visits sum)' AS metric,
+        (
+            SELECT COALESCE(SUM(
+                CASE WHEN TRIM(visits) ~ '^-?[0-9]+$' THEN TRIM(visits)::bigint ELSE 0 END
+            ), 0)
+            FROM src.facility_daily
+        )::bigint AS source,
+        (SELECT COALESCE(SUM(visits), 0) FROM mart.fct_facility_day)::bigint AS loaded,
+        (
+            SELECT COALESCE(SUM(
+                CASE WHEN TRIM(visits) ~ '^-?[0-9]+$' THEN TRIM(visits)::bigint ELSE 0 END
+            ), 0)
+            FROM rej.rej_facility_daily
+        )::bigint AS rejected,
+        (
+            (
+                SELECT COALESCE(SUM(
+                    CASE WHEN TRIM(visits) ~ '^-?[0-9]+$' THEN TRIM(visits)::bigint ELSE 0 END
+                ), 0)
+                FROM src.facility_daily
+            )
+            - (
+                SELECT COALESCE(SUM(
+                    CASE WHEN TRIM(visits) ~ '^-?[0-9]+$' THEN TRIM(visits)::bigint ELSE 0 END
+                ), 0)
+                FROM rej.rej_facility_daily
+            )
+            - (SELECT COALESCE(SUM(visits), 0) FROM int.int_facility_daily)
+        )::bigint AS duplicates
+),
+all_totals AS (
+    SELECT * FROM fd_counts
+    UNION ALL
+    SELECT * FROM lv_counts
+    UNION ALL
+    SELECT * FROM fd_visits
+)
+SELECT
+    metric,
+    source,
+    loaded,
+    rejected,
+    duplicates,
+    (source - loaded - rejected - duplicates) AS gap
+FROM all_totals;
 
 \echo '=== SECTION 3.5: DATA QUALITY TEST RESULTS ==='
 SELECT
     dimension,
     test,
     failing_rows,
-    CASE WHEN failing_rows = 0 THEN 'PASS' ELSE 'FAIL' END AS status
+    CASE WHEN failing_rows = 0 THEN 'pass' ELSE 'fail' END AS result
 FROM audit.test_result
 ORDER BY dimension, test;
+
+\echo '=== SECTION 3.5: PER-FACILITY FRESHNESS SUMMARY ==='
+WITH mart_hwm AS (
+    SELECT MAX(dd2.full_date) AS max_date
+    FROM mart.fct_facility_day f2
+    JOIN shared.dim_date dd2 ON dd2.date_key = f2.date_key
+)
+SELECT
+    df.facility_code,
+    df.facility_name,
+    df.facility_type,
+    MAX(dd.full_date) AS latest_usage_date,
+    (h.max_date - MAX(dd.full_date)) AS days_behind
+FROM mart.dim_facility df
+CROSS JOIN mart_hwm h
+LEFT JOIN mart.fct_facility_day f ON f.facility_key = df.facility_key
+LEFT JOIN shared.dim_date dd ON dd.date_key = f.date_key
+WHERE df.is_current = true
+GROUP BY df.facility_code, df.facility_name, df.facility_type, h.max_date
+ORDER BY days_behind DESC NULLS FIRST, df.facility_code;
 
 \echo '=== SECTION 3.5: ACTIVE FRESHNESS ALERTS ==='
 SELECT
@@ -174,7 +278,7 @@ SELECT
 FROM audit.alert
 ORDER BY raised_at;
 
-\echo '=== SECTION 3.6: REJECT SUMMARY BY REASON ==='
+\echo '=== SECTION 3.6: REJECTED ROWS SUMMARY BY REASON ==='
 SELECT
     'rej.rej_facility_daily' AS reject_table,
     reject_reason,
