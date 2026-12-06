@@ -84,8 +84,24 @@ CROSS JOIN (
     FROM audit.etl_watermark
     WHERE source_name = 'facility_daily'
 ) wm
-WHERE TRIM(s.updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
-  AND TRIM(s.updated_at)::timestamp > wm.last_wm;
+WHERE CASE
+    WHEN TRIM(s.updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$' THEN
+        CASE
+            WHEN SUBSTRING(TRIM(s.updated_at), 6, 2) IN ('01','03','05','07','08','10','12')
+              OR (SUBSTRING(TRIM(s.updated_at), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(s.updated_at), 9, 2)::int <= 30)
+              OR (
+                  SUBSTRING(TRIM(s.updated_at), 6, 2) = '02'
+                  AND SUBSTRING(TRIM(s.updated_at), 9, 2)::int <= CASE
+                      WHEN (SUBSTRING(TRIM(s.updated_at), 1, 4)::int % 4 = 0
+                        AND (SUBSTRING(TRIM(s.updated_at), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(s.updated_at), 1, 4)::int % 400 = 0))
+                      THEN 29 ELSE 28
+                  END
+              )
+            THEN TRIM(s.updated_at)::timestamp
+            ELSE NULL
+        END
+    ELSE NULL
+END > wm.last_wm;
 
 CREATE TEMP TABLE tmp_fd_dedup ON COMMIT DROP AS
 SELECT DISTINCT *
@@ -97,57 +113,88 @@ WITH staged_delta AS (
         d.*,
         REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g') AS clean_facility_code,
         CASE
-            WHEN TRIM(d.usage_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$'
-             AND (
-                 SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('01','03','05','07','08','10','12')
-                 OR (SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= 30)
-                 OR (
-                     SUBSTRING(TRIM(d.usage_date), 6, 2) = '02'
-                     AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= CASE
-                         WHEN (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 4 = 0
-                           AND (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 400 = 0))
-                         THEN 29 ELSE 28
-                     END
-                 )
-             )
-            THEN to_date(TRIM(d.usage_date), 'YYYY-MM-DD')
-            WHEN TRIM(d.usage_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}$'
-             AND (
-                 SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('01','03','05','07','08','10','12')
-                 OR (SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= 30)
-                 OR (
-                     SUBSTRING(TRIM(d.usage_date), 1, 2) = '02'
-                     AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= CASE
-                         WHEN (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 4 = 0
-                           AND (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 400 = 0))
-                         THEN 29 ELSE 28
-                     END
-                 )
-             )
-            THEN to_date(TRIM(d.usage_date), 'MM/DD/YYYY')
-            WHEN TRIM(d.usage_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}$'
-             AND (
-                 LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
-                 OR (LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= 30)
-                 OR (
-                     LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) = 'feb'
-                     AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= CASE
-                         WHEN (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 4 = 0
-                           AND (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 400 = 0))
-                         THEN 29 ELSE 28
-                     END
-                 )
-             )
-            THEN to_date(INITCAP(TRIM(d.usage_date)), 'DD-Mon-YYYY')
+            WHEN TRIM(d.usage_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$' THEN
+                CASE
+                    WHEN SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('01','03','05','07','08','10','12')
+                      OR (SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= 30)
+                      OR (
+                          SUBSTRING(TRIM(d.usage_date), 6, 2) = '02'
+                          AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN to_date(TRIM(d.usage_date), 'YYYY-MM-DD')
+                    ELSE NULL
+                END
+            WHEN TRIM(d.usage_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}$' THEN
+                CASE
+                    WHEN SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('01','03','05','07','08','10','12')
+                      OR (SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= 30)
+                      OR (
+                          SUBSTRING(TRIM(d.usage_date), 1, 2) = '02'
+                          AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN to_date(TRIM(d.usage_date), 'MM/DD/YYYY')
+                    ELSE NULL
+                END
+            WHEN TRIM(d.usage_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}$' THEN
+                CASE
+                    WHEN LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
+                      OR (LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= 30)
+                      OR (
+                          LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) = 'feb'
+                          AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN to_date(INITCAP(TRIM(d.usage_date)), 'DD-Mon-YYYY')
+                    ELSE NULL
+                END
             ELSE NULL
         END AS parsed_date,
-        TRIM(d.visits) AS raw_visits,
-        COALESCE(NULLIF(TRIM(d.bookings), ''), '0') AS raw_bookings,
-        TRIM(d.hours_open) AS raw_hours_open,
-        TRIM(d.peak_occupancy) AS raw_peak_occupancy,
         CASE
-            WHEN TRIM(d.updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
-            THEN TRIM(d.updated_at)::timestamp
+            WHEN TRIM(d.visits) ~ '^[0-9]+$' THEN TRIM(d.visits)::integer
+            ELSE NULL
+        END AS parsed_visits,
+        CASE
+            WHEN COALESCE(NULLIF(TRIM(d.bookings), ''), '0') ~ '^[0-9]+$'
+            THEN COALESCE(NULLIF(TRIM(d.bookings), ''), '0')::integer
+            ELSE NULL
+        END AS parsed_bookings,
+        CASE
+            WHEN TRIM(d.hours_open) ~ '^[0-9]+(\.[0-9]+)?$'
+            THEN TRIM(d.hours_open)::numeric(5,2)
+            ELSE NULL
+        END AS parsed_hours_open,
+        CASE
+            WHEN TRIM(d.peak_occupancy) ~ '^[0-9]+$'
+            THEN TRIM(d.peak_occupancy)::integer
+            ELSE NULL
+        END AS parsed_peak_occupancy,
+        CASE
+            WHEN TRIM(d.updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$' THEN
+                CASE
+                    WHEN SUBSTRING(TRIM(d.updated_at), 6, 2) IN ('01','03','05','07','08','10','12')
+                      OR (SUBSTRING(TRIM(d.updated_at), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.updated_at), 9, 2)::int <= 30)
+                      OR (
+                          SUBSTRING(TRIM(d.updated_at), 6, 2) = '02'
+                          AND SUBSTRING(TRIM(d.updated_at), 9, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.updated_at), 1, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.updated_at), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.updated_at), 1, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN TRIM(d.updated_at)::timestamp
+                    ELSE NULL
+                END
             ELSE NULL
         END AS parsed_updated_at,
         f.facility_type
@@ -170,20 +217,18 @@ SELECT
             THEN 'invalid_updated_at'
         WHEN s.clean_facility_code IS NULL OR s.facility_type IS NULL
             THEN 'unknown_facility_code'
-        WHEN s.raw_visits IS NULL OR s.raw_visits !~ '^[0-9]+$'
+        WHEN s.parsed_visits IS NULL
             THEN 'invalid_visits'
-        WHEN s.raw_bookings !~ '^[0-9]+$'
+        WHEN s.parsed_bookings IS NULL
             THEN 'invalid_bookings'
-        WHEN s.raw_hours_open IS NULL
-          OR s.raw_hours_open !~ '^[0-9]+(\.[0-9]+)?$'
-          OR s.raw_hours_open::numeric <= 0
+        WHEN s.parsed_hours_open IS NULL OR s.parsed_hours_open <= 0
             THEN 'invalid_hours_open'
-        WHEN s.raw_peak_occupancy IS NULL OR s.raw_peak_occupancy !~ '^[0-9]+$'
+        WHEN s.parsed_peak_occupancy IS NULL
             THEN 'invalid_peak_occupancy'
         WHEN EXTRACT(ISODOW FROM s.parsed_date) = 7
             THEN 'closed_sunday'
         WHEN (s.facility_type = 'LIBRARY' OR s.clean_facility_code LIKE 'LIB-%')
-         AND s.raw_bookings::integer > 0
+         AND s.parsed_bookings > 0
             THEN 'library_bookings_not_allowed'
         ELSE NULL
     END AS reject_reason
@@ -213,13 +258,13 @@ WHERE reject_reason IS NOT NULL;
 
 CREATE TEMP TABLE tmp_fd_clean ON COMMIT DROP AS
 SELECT DISTINCT ON (clean_facility_code, parsed_date)
-    clean_facility_code         AS facility_code,
-    parsed_date                 AS usage_date,
-    raw_visits::integer         AS visits,
-    raw_bookings::integer       AS bookings,
-    raw_hours_open::numeric(5,2) AS hours_open,
-    raw_peak_occupancy::integer AS peak_occupancy,
-    parsed_updated_at           AS updated_at
+    clean_facility_code   AS facility_code,
+    parsed_date           AS usage_date,
+    parsed_visits         AS visits,
+    parsed_bookings       AS bookings,
+    parsed_hours_open     AS hours_open,
+    parsed_peak_occupancy AS peak_occupancy,
+    parsed_updated_at     AS updated_at
 FROM tmp_fd_classified
 WHERE reject_reason IS NULL
 ORDER BY clean_facility_code, parsed_date, parsed_updated_at DESC;
@@ -316,8 +361,24 @@ CROSS JOIN (
     FROM audit.etl_watermark
     WHERE source_name = 'library_visits'
 ) wm
-WHERE TRIM(s.recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
-  AND TRIM(s.recorded_at)::timestamp > wm.last_wm;
+WHERE CASE
+    WHEN TRIM(s.recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$' THEN
+        CASE
+            WHEN SUBSTRING(TRIM(s.recorded_at), 6, 2) IN ('01','03','05','07','08','10','12')
+              OR (SUBSTRING(TRIM(s.recorded_at), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(s.recorded_at), 9, 2)::int <= 30)
+              OR (
+                  SUBSTRING(TRIM(s.recorded_at), 6, 2) = '02'
+                  AND SUBSTRING(TRIM(s.recorded_at), 9, 2)::int <= CASE
+                      WHEN (SUBSTRING(TRIM(s.recorded_at), 1, 4)::int % 4 = 0
+                        AND (SUBSTRING(TRIM(s.recorded_at), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(s.recorded_at), 1, 4)::int % 400 = 0))
+                      THEN 29 ELSE 28
+                  END
+              )
+            THEN TRIM(s.recorded_at)::timestamp
+            ELSE NULL
+        END
+    ELSE NULL
+END > wm.last_wm;
 
 CREATE TEMP TABLE tmp_lv_dedup ON COMMIT DROP AS
 SELECT DISTINCT *
@@ -331,48 +392,51 @@ WITH staged_delta AS (
         REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g') AS clean_facility_code,
         UPPER(TRIM(d.student_id)) AS clean_student_id,
         CASE
-            WHEN TRIM(d.visit_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$'
-             AND (
-                 SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('01','03','05','07','08','10','12')
-                 OR (SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= 30)
-                 OR (
-                     SUBSTRING(TRIM(d.visit_date), 6, 2) = '02'
-                     AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= CASE
-                         WHEN (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 4 = 0
-                           AND (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 400 = 0))
-                         THEN 29 ELSE 28
-                     END
-                 )
-             )
-            THEN to_date(TRIM(d.visit_date), 'YYYY-MM-DD')
-            WHEN TRIM(d.visit_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}$'
-             AND (
-                 SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('01','03','05','07','08','10','12')
-                 OR (SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= 30)
-                 OR (
-                     SUBSTRING(TRIM(d.visit_date), 1, 2) = '02'
-                     AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= CASE
-                         WHEN (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 4 = 0
-                           AND (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 400 = 0))
-                         THEN 29 ELSE 28
-                     END
-                 )
-             )
-            THEN to_date(TRIM(d.visit_date), 'MM/DD/YYYY')
-            WHEN TRIM(d.visit_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}$'
-             AND (
-                 LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
-                 OR (LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= 30)
-                 OR (
-                     LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) = 'feb'
-                     AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= CASE
-                         WHEN (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 4 = 0
-                           AND (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 400 = 0))
-                         THEN 29 ELSE 28
-                     END
-                 )
-             )
-            THEN to_date(INITCAP(TRIM(d.visit_date)), 'DD-Mon-YYYY')
+            WHEN TRIM(d.visit_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$' THEN
+                CASE
+                    WHEN SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('01','03','05','07','08','10','12')
+                      OR (SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= 30)
+                      OR (
+                          SUBSTRING(TRIM(d.visit_date), 6, 2) = '02'
+                          AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN to_date(TRIM(d.visit_date), 'YYYY-MM-DD')
+                    ELSE NULL
+                END
+            WHEN TRIM(d.visit_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}$' THEN
+                CASE
+                    WHEN SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('01','03','05','07','08','10','12')
+                      OR (SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= 30)
+                      OR (
+                          SUBSTRING(TRIM(d.visit_date), 1, 2) = '02'
+                          AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN to_date(TRIM(d.visit_date), 'MM/DD/YYYY')
+                    ELSE NULL
+                END
+            WHEN TRIM(d.visit_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}$' THEN
+                CASE
+                    WHEN LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
+                      OR (LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= 30)
+                      OR (
+                          LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) = 'feb'
+                          AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN to_date(INITCAP(TRIM(d.visit_date)), 'DD-Mon-YYYY')
+                    ELSE NULL
+                END
             ELSE NULL
         END AS parsed_visit_date,
         CASE
@@ -381,8 +445,21 @@ WITH staged_delta AS (
             ELSE NULL
         END AS parsed_time_in,
         CASE
-            WHEN TRIM(d.recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
-            THEN TRIM(d.recorded_at)::timestamp
+            WHEN TRIM(d.recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$' THEN
+                CASE
+                    WHEN SUBSTRING(TRIM(d.recorded_at), 6, 2) IN ('01','03','05','07','08','10','12')
+                      OR (SUBSTRING(TRIM(d.recorded_at), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.recorded_at), 9, 2)::int <= 30)
+                      OR (
+                          SUBSTRING(TRIM(d.recorded_at), 6, 2) = '02'
+                          AND SUBSTRING(TRIM(d.recorded_at), 9, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.recorded_at), 1, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.recorded_at), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.recorded_at), 1, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN TRIM(d.recorded_at)::timestamp
+                    ELSE NULL
+                END
             ELSE NULL
         END AS parsed_recorded_at,
         f.facility_type
@@ -626,13 +703,45 @@ SELECT
     'CASE_1_IMMEDIATE_RERUN' AS check_case,
     (SELECT COUNT(*)
      FROM src.facility_daily
-     WHERE TRIM(updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
-       AND TRIM(updated_at)::timestamp > (SELECT last_value FROM audit.etl_watermark WHERE source_name = 'facility_daily')
+     WHERE CASE
+         WHEN TRIM(updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$' THEN
+             CASE
+                 WHEN SUBSTRING(TRIM(updated_at), 6, 2) IN ('01','03','05','07','08','10','12')
+                   OR (SUBSTRING(TRIM(updated_at), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(updated_at), 9, 2)::int <= 30)
+                   OR (
+                       SUBSTRING(TRIM(updated_at), 6, 2) = '02'
+                       AND SUBSTRING(TRIM(updated_at), 9, 2)::int <= CASE
+                           WHEN (SUBSTRING(TRIM(updated_at), 1, 4)::int % 4 = 0
+                             AND (SUBSTRING(TRIM(updated_at), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(updated_at), 1, 4)::int % 400 = 0))
+                           THEN 29 ELSE 28
+                       END
+                   )
+                 THEN TRIM(updated_at)::timestamp
+                 ELSE NULL
+             END
+         ELSE NULL
+     END > (SELECT last_value FROM audit.etl_watermark WHERE source_name = 'facility_daily')
     ) AS pending_facility_daily,
     (SELECT COUNT(*)
      FROM src.library_visits
-     WHERE TRIM(recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
-       AND TRIM(recorded_at)::timestamp > (SELECT last_value FROM audit.etl_watermark WHERE source_name = 'library_visits')
+     WHERE CASE
+         WHEN TRIM(recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$' THEN
+             CASE
+                 WHEN SUBSTRING(TRIM(recorded_at), 6, 2) IN ('01','03','05','07','08','10','12')
+                   OR (SUBSTRING(TRIM(recorded_at), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(recorded_at), 9, 2)::int <= 30)
+                   OR (
+                       SUBSTRING(TRIM(recorded_at), 6, 2) = '02'
+                       AND SUBSTRING(TRIM(recorded_at), 9, 2)::int <= CASE
+                           WHEN (SUBSTRING(TRIM(recorded_at), 1, 4)::int % 4 = 0
+                             AND (SUBSTRING(TRIM(recorded_at), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(recorded_at), 1, 4)::int % 400 = 0))
+                           THEN 29 ELSE 28
+                       END
+                   )
+                 THEN TRIM(recorded_at)::timestamp
+                 ELSE NULL
+             END
+         ELSE NULL
+     END > (SELECT last_value FROM audit.etl_watermark WHERE source_name = 'library_visits')
     ) AS pending_library_visits;
 
 -- Case 2: Reset-watermark rerun -> identical row counts and SUM(visits)
@@ -660,57 +769,88 @@ parsed_fd AS (
     SELECT
         REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g') AS facility_code,
         CASE
-            WHEN TRIM(d.usage_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$'
-             AND (
-                 SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('01','03','05','07','08','10','12')
-                 OR (SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= 30)
-                 OR (
-                     SUBSTRING(TRIM(d.usage_date), 6, 2) = '02'
-                     AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= CASE
-                         WHEN (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 4 = 0
-                           AND (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 400 = 0))
-                         THEN 29 ELSE 28
-                     END
-                 )
-             )
-            THEN to_date(TRIM(d.usage_date), 'YYYY-MM-DD')
-            WHEN TRIM(d.usage_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}$'
-             AND (
-                 SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('01','03','05','07','08','10','12')
-                 OR (SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= 30)
-                 OR (
-                     SUBSTRING(TRIM(d.usage_date), 1, 2) = '02'
-                     AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= CASE
-                         WHEN (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 4 = 0
-                           AND (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 400 = 0))
-                         THEN 29 ELSE 28
-                     END
-                 )
-             )
-            THEN to_date(TRIM(d.usage_date), 'MM/DD/YYYY')
-            WHEN TRIM(d.usage_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}$'
-             AND (
-                 LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
-                 OR (LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= 30)
-                 OR (
-                     LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) = 'feb'
-                     AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= CASE
-                         WHEN (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 4 = 0
-                           AND (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 400 = 0))
-                         THEN 29 ELSE 28
-                     END
-                 )
-             )
-            THEN to_date(INITCAP(TRIM(d.usage_date)), 'DD-Mon-YYYY')
+            WHEN TRIM(d.usage_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$' THEN
+                CASE
+                    WHEN SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('01','03','05','07','08','10','12')
+                      OR (SUBSTRING(TRIM(d.usage_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= 30)
+                      OR (
+                          SUBSTRING(TRIM(d.usage_date), 6, 2) = '02'
+                          AND SUBSTRING(TRIM(d.usage_date), 9, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 1, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN to_date(TRIM(d.usage_date), 'YYYY-MM-DD')
+                    ELSE NULL
+                END
+            WHEN TRIM(d.usage_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}$' THEN
+                CASE
+                    WHEN SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('01','03','05','07','08','10','12')
+                      OR (SUBSTRING(TRIM(d.usage_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= 30)
+                      OR (
+                          SUBSTRING(TRIM(d.usage_date), 1, 2) = '02'
+                          AND SUBSTRING(TRIM(d.usage_date), 4, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 7, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN to_date(TRIM(d.usage_date), 'MM/DD/YYYY')
+                    ELSE NULL
+                END
+            WHEN TRIM(d.usage_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}$' THEN
+                CASE
+                    WHEN LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
+                      OR (LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= 30)
+                      OR (
+                          LOWER(SUBSTRING(TRIM(d.usage_date), 4, 3)) = 'feb'
+                          AND SUBSTRING(TRIM(d.usage_date), 1, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.usage_date), 8, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN to_date(INITCAP(TRIM(d.usage_date)), 'DD-Mon-YYYY')
+                    ELSE NULL
+                END
             ELSE NULL
         END AS usage_date,
-        TRIM(d.visits) AS raw_visits,
-        COALESCE(NULLIF(TRIM(d.bookings), ''), '0') AS raw_bookings,
-        TRIM(d.hours_open) AS raw_hours_open,
-        TRIM(d.peak_occupancy) AS raw_peak_occupancy,
         CASE
-            WHEN TRIM(d.updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
-            THEN TRIM(d.updated_at)::timestamp
+            WHEN TRIM(d.visits) ~ '^[0-9]+$' THEN TRIM(d.visits)::integer
+            ELSE NULL
+        END AS parsed_visits,
+        CASE
+            WHEN COALESCE(NULLIF(TRIM(d.bookings), ''), '0') ~ '^[0-9]+$'
+            THEN COALESCE(NULLIF(TRIM(d.bookings), ''), '0')::integer
+            ELSE NULL
+        END AS parsed_bookings,
+        CASE
+            WHEN TRIM(d.hours_open) ~ '^[0-9]+(\.[0-9]+)?$'
+            THEN TRIM(d.hours_open)::numeric(5,2)
+            ELSE NULL
+        END AS parsed_hours_open,
+        CASE
+            WHEN TRIM(d.peak_occupancy) ~ '^[0-9]+$'
+            THEN TRIM(d.peak_occupancy)::integer
+            ELSE NULL
+        END AS parsed_peak_occupancy,
+        CASE
+            WHEN TRIM(d.updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$' THEN
+                CASE
+                    WHEN SUBSTRING(TRIM(d.updated_at), 6, 2) IN ('01','03','05','07','08','10','12')
+                      OR (SUBSTRING(TRIM(d.updated_at), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.updated_at), 9, 2)::int <= 30)
+                      OR (
+                          SUBSTRING(TRIM(d.updated_at), 6, 2) = '02'
+                          AND SUBSTRING(TRIM(d.updated_at), 9, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.updated_at), 1, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.updated_at), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.updated_at), 1, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN TRIM(d.updated_at)::timestamp
+                    ELSE NULL
+                END
             ELSE NULL
         END AS source_updated_at
     FROM dedup_fd d
@@ -719,10 +859,10 @@ clean_latest AS (
     SELECT DISTINCT ON (p.facility_code, p.usage_date)
         p.facility_code,
         p.usage_date,
-        p.raw_visits::integer AS visits,
-        p.raw_bookings::integer AS bookings,
-        p.raw_hours_open::numeric(5,2) AS hours_open,
-        p.raw_peak_occupancy::integer AS peak_occupancy,
+        p.parsed_visits         AS visits,
+        p.parsed_bookings       AS bookings,
+        p.parsed_hours_open     AS hours_open,
+        p.parsed_peak_occupancy AS peak_occupancy,
         p.source_updated_at
     FROM parsed_fd p
     JOIN int.int_facilities f
@@ -736,13 +876,13 @@ clean_latest AS (
       AND p.source_updated_at > wm.last_wm
       AND p.usage_date IS NOT NULL
       AND EXTRACT(ISODOW FROM p.usage_date) <> 7
-      AND p.raw_visits ~ '^[0-9]+$'
-      AND p.raw_bookings ~ '^[0-9]+$'
-      AND p.raw_hours_open ~ '^[0-9]+(\.[0-9]+)?$'
-      AND p.raw_hours_open::numeric > 0
-      AND p.raw_peak_occupancy ~ '^[0-9]+$'
+      AND p.parsed_visits IS NOT NULL
+      AND p.parsed_bookings IS NOT NULL
+      AND p.parsed_hours_open IS NOT NULL
+      AND p.parsed_hours_open > 0
+      AND p.parsed_peak_occupancy IS NOT NULL
       AND NOT ((f.facility_type = 'LIBRARY' OR f.facility_code LIKE 'LIB-%')
-               AND p.raw_bookings::integer > 0)
+               AND p.parsed_bookings > 0)
     ORDER BY p.facility_code, p.usage_date, p.source_updated_at DESC
 )
 SELECT
@@ -791,48 +931,51 @@ parsed_lv AS (
         UPPER(TRIM(d.student_id)) AS student_id,
         REGEXP_REPLACE(UPPER(TRIM(d.facility_code)), '\s+', '-', 'g') AS facility_code,
         CASE
-            WHEN TRIM(d.visit_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$'
-             AND (
-                 SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('01','03','05','07','08','10','12')
-                 OR (SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= 30)
-                 OR (
-                     SUBSTRING(TRIM(d.visit_date), 6, 2) = '02'
-                     AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= CASE
-                         WHEN (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 4 = 0
-                           AND (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 400 = 0))
-                         THEN 29 ELSE 28
-                     END
-                 )
-             )
-            THEN to_date(TRIM(d.visit_date), 'YYYY-MM-DD')
-            WHEN TRIM(d.visit_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}$'
-             AND (
-                 SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('01','03','05','07','08','10','12')
-                 OR (SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= 30)
-                 OR (
-                     SUBSTRING(TRIM(d.visit_date), 1, 2) = '02'
-                     AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= CASE
-                         WHEN (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 4 = 0
-                           AND (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 400 = 0))
-                         THEN 29 ELSE 28
-                     END
-                 )
-             )
-            THEN to_date(TRIM(d.visit_date), 'MM/DD/YYYY')
-            WHEN TRIM(d.visit_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}$'
-             AND (
-                 LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
-                 OR (LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= 30)
-                 OR (
-                     LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) = 'feb'
-                     AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= CASE
-                         WHEN (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 4 = 0
-                           AND (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 400 = 0))
-                         THEN 29 ELSE 28
-                     END
-                 )
-             )
-            THEN to_date(INITCAP(TRIM(d.visit_date)), 'DD-Mon-YYYY')
+            WHEN TRIM(d.visit_date) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$' THEN
+                CASE
+                    WHEN SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('01','03','05','07','08','10','12')
+                      OR (SUBSTRING(TRIM(d.visit_date), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= 30)
+                      OR (
+                          SUBSTRING(TRIM(d.visit_date), 6, 2) = '02'
+                          AND SUBSTRING(TRIM(d.visit_date), 9, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 1, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN to_date(TRIM(d.visit_date), 'YYYY-MM-DD')
+                    ELSE NULL
+                END
+            WHEN TRIM(d.visit_date) ~ '^(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}$' THEN
+                CASE
+                    WHEN SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('01','03','05','07','08','10','12')
+                      OR (SUBSTRING(TRIM(d.visit_date), 1, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= 30)
+                      OR (
+                          SUBSTRING(TRIM(d.visit_date), 1, 2) = '02'
+                          AND SUBSTRING(TRIM(d.visit_date), 4, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 7, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN to_date(TRIM(d.visit_date), 'MM/DD/YYYY')
+                    ELSE NULL
+                END
+            WHEN TRIM(d.visit_date) ~* '^(0[1-9]|[12]\d|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}$' THEN
+                CASE
+                    WHEN LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('jan','mar','may','jul','aug','oct','dec')
+                      OR (LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) IN ('apr','jun','sep','nov') AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= 30)
+                      OR (
+                          LOWER(SUBSTRING(TRIM(d.visit_date), 4, 3)) = 'feb'
+                          AND SUBSTRING(TRIM(d.visit_date), 1, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.visit_date), 8, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN to_date(INITCAP(TRIM(d.visit_date)), 'DD-Mon-YYYY')
+                    ELSE NULL
+                END
             ELSE NULL
         END AS visit_date,
         CASE
@@ -841,8 +984,21 @@ parsed_lv AS (
             ELSE NULL
         END AS time_in,
         CASE
-            WHEN TRIM(d.recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
-            THEN TRIM(d.recorded_at)::timestamp
+            WHEN TRIM(d.recorded_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$' THEN
+                CASE
+                    WHEN SUBSTRING(TRIM(d.recorded_at), 6, 2) IN ('01','03','05','07','08','10','12')
+                      OR (SUBSTRING(TRIM(d.recorded_at), 6, 2) IN ('04','06','09','11') AND SUBSTRING(TRIM(d.recorded_at), 9, 2)::int <= 30)
+                      OR (
+                          SUBSTRING(TRIM(d.recorded_at), 6, 2) = '02'
+                          AND SUBSTRING(TRIM(d.recorded_at), 9, 2)::int <= CASE
+                              WHEN (SUBSTRING(TRIM(d.recorded_at), 1, 4)::int % 4 = 0
+                                AND (SUBSTRING(TRIM(d.recorded_at), 1, 4)::int % 100 <> 0 OR SUBSTRING(TRIM(d.recorded_at), 1, 4)::int % 400 = 0))
+                              THEN 29 ELSE 28
+                          END
+                      )
+                    THEN TRIM(d.recorded_at)::timestamp
+                    ELSE NULL
+                END
             ELSE NULL
         END AS source_recorded_at
     FROM dedup_lv d
