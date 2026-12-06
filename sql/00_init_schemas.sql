@@ -199,6 +199,15 @@ CREATE TABLE mart.fct_library_attendance (
     source_recorded_at timestamp NOT NULL
 );
 
+COMMENT ON TABLE mart.dim_visit_context IS
+    '[PUBLIC] Pre-populated 12-row junk dimension combining time_of_day_band, day_type, and is_exam_week.';
+
+COMMENT ON COLUMN mart.fct_facility_day.peak_occupancy IS
+    '[INTERNAL] Highest headcount on an open day (semi-additive; aggregate across dates with MAX or AVG, never SUM).';
+
+COMMENT ON COLUMN mart.fct_library_attendance.visit_id IS
+    '[INTERNAL] Gate tap identifier kept on the fact row (degenerate dimension).';
+    
 COMMIT;
 
 \echo 'Warehouse schemas and tables initialized.'
