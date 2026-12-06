@@ -176,9 +176,8 @@ WITH fd_counts AS (
         (SELECT COUNT(*) FROM mart.fct_facility_day)::bigint AS loaded,
         (SELECT COUNT(*) FROM rej.rej_facility_daily)::bigint AS rejected,
         (
-            (SELECT COUNT(*) FROM src.facility_daily)
-            - (SELECT COUNT(*) FROM rej.rej_facility_daily)
-            - (SELECT COUNT(*) FROM int.int_facility_daily)
+            (SELECT COUNT(*) FROM stg.stg_facility_daily)
+            - (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM stg.stg_facility_daily) d)
         )::bigint AS duplicates
 ),
 lv_counts AS (
@@ -188,9 +187,8 @@ lv_counts AS (
         (SELECT COUNT(*) FROM mart.fct_library_attendance)::bigint AS loaded,
         (SELECT COUNT(*) FROM rej.rej_library_visits)::bigint AS rejected,
         (
-            (SELECT COUNT(*) FROM src.library_visits)
-            - (SELECT COUNT(*) FROM rej.rej_library_visits)
-            - (SELECT COUNT(*) FROM int.int_library_visits)
+            (SELECT COUNT(*) FROM stg.stg_library_visits)
+            - (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM stg.stg_library_visits) d)
         )::bigint AS duplicates
 ),
 fd_visits AS (
@@ -214,15 +212,14 @@ fd_visits AS (
                 SELECT COALESCE(SUM(
                     CASE WHEN TRIM(visits) ~ '^-?[0-9]+$' THEN TRIM(visits)::bigint ELSE 0 END
                 ), 0)
-                FROM src.facility_daily
+                FROM stg.stg_facility_daily
             )
             - (
                 SELECT COALESCE(SUM(
                     CASE WHEN TRIM(visits) ~ '^-?[0-9]+$' THEN TRIM(visits)::bigint ELSE 0 END
                 ), 0)
-                FROM rej.rej_facility_daily
+                FROM (SELECT DISTINCT * FROM stg.stg_facility_daily) d
             )
-            - (SELECT COALESCE(SUM(visits), 0) FROM int.int_facility_daily)
         )::bigint AS duplicates
 ),
 all_totals AS (
