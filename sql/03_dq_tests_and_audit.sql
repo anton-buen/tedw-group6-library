@@ -1,8 +1,6 @@
 -- Group 6: Library and facilities use
--- File: sql/03_dq_tests_and_audit.sql
--- Role: Data Steward (Althea Kate Fian) - Checklist Items 3.4, 3.5, 3.6
--- Runs all 5 Data Quality test dimensions, raises freshness alerts,
--- and outputs audit reconciliation and reject reason summaries.
+-- Runs post-load data-quality checks into audit.test_result, raises freshness
+-- alerts into audit.alert, and reconciles source-to-mart row and metric counts.
 
 \set ON_ERROR_STOP on
 SET client_min_messages = warning;

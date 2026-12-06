@@ -1,6 +1,6 @@
 -- Group 6: Library and facilities use
--- File: sql/07_rls_governance.sql
--- Role: Data Steward (Althea Kate Fian) - Checklist Item 6.1 (Row-Level Security)
+-- Configures row-level security on mart.fct_facility_day and mart.fct_library_attendance,
+-- seeds audit.facility_supervisor, and verifies role-scoped visibility.
 
 \set ON_ERROR_STOP on
 SET client_min_messages = warning;
@@ -73,7 +73,7 @@ CREATE POLICY rls_fct_library_attendance_supervisor
 
 COMMIT;
 
--- 6. Proof Test: Identical query run as table owner (postgres) vs. supervisor role (sup_room)
+-- 6. Proof Tests (Section 6.1): Owner vs. Supervisor RLS Verification
 \echo '=== RLS PROOF TEST 1: Running as table owner (postgres) ==='
 SELECT
     current_user AS active_role,
@@ -97,5 +97,19 @@ FROM mart.fct_facility_day f
 JOIN mart.dim_facility df ON df.facility_key = f.facility_key
 GROUP BY df.facility_type
 ORDER BY df.facility_type;
+
+\echo '=== RLS PROOF TEST 3: Supervisor querying another facility_type (LAB) returns 0 rows ==='
+SELECT COUNT(*) AS lab_rows_visible
+FROM mart.fct_facility_day f
+JOIN mart.dim_facility df ON df.facility_key = f.facility_key
+WHERE df.facility_type = 'LAB';
+
+\echo '=== RLS PROOF TEST 4: Supervisor write attempt blocked ==='
+\set ON_ERROR_STOP off
+INSERT INTO mart.fct_facility_day (
+    facility_key, date_key, term_key, visits, bookings, hours_open, peak_occupancy, source_updated_at
+)
+VALUES (1, 20260510, 20253, 1, 0, 8.00, 1, now());
+\set ON_ERROR_STOP on
 
 RESET ROLE;

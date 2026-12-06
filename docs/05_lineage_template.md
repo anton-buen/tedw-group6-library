@@ -4,71 +4,16 @@ End-to-end data flow from raw extract files (`source/`) through staging, cleanin
 
 ```mermaid
 flowchart LR
-    subgraph Extract["1. Source Extract Files"]
-        F1["source/01_library_source.sql<br/>(Initial Load: up to 2026-05-10)"]
-        F2["source/02_library_changes.sql<br/>(CDC Change File: May 11–16 + late fixes)"]
-    end
-
-    subgraph Source["2. Read-Only Source (src)"]
-        S1["src.facilities"]
-        S2["src.facility_daily"]
-        S3["src.library_visits"]
-    end
-
-    subgraph Staging["3. Raw Staging (stg)"]
-        ST1["stg.stg_facilities"]
-        ST2["stg.stg_facility_daily"]
-        ST3["stg.stg_library_visits"]
-    end
-
-    subgraph Transform["4. Cleaning, Rejects & Watermark"]
-        INT["int.int_facilities<br/>int.int_facility_daily<br/>int.int_library_visits"]
-        REJ["rej.rej_facility_daily<br/>rej.rej_library_visits<br/>(Quarantined with reject_reason)"]
-        WM[("audit.etl_watermark<br/>(Tracks last_value per source)")]
-    end
-
-    subgraph Warehouse["5. Star Schema (mart & shared)"]
-        DIM["mart.dim_facility (SCD Type 1 & 2)<br/>mart.dim_visit_context (Junk Dim)"]
-        SHD["shared.dim_date, dim_term,<br/>dim_student, dim_program, dim_college"]
-        FCT["mart.fct_facility_day<br/>mart.fct_library_attendance"]
-    end
-
-    subgraph Governance["6. Data Quality & Audit (sql/03)"]
-        DQ["audit.load_log (Reconciliation)<br/>audit.test_result (5 DQ Dimensions)<br/>audit.alert (Freshness Alerts)"]
-    end
-
-    subgraph Consumption["7. Governed Semantic Layer & BI"]
-        VW["mart.v_facility_usage<br/>(security_invoker = true)"]
-        BI["Analytical Queries (Q1–Q5)<br/>& RLS-Filtered Supervisor Views"]
-    end
-
-    F1 --> Source
-    F2 --> Source
-    S1 --> ST1
-    S2 --> ST2
-    S3 --> ST3
-
-    ST1 --> INT
-    ST2 --> INT
-    ST3 --> INT
-    ST2 -- "Unfixable rows" --> REJ
-    ST3 -- "Unknown student / invalid" --> REJ
-    WM -. "Incremental filter & update" .-> INT
-
-    INT --> DIM
-    INT --> FCT
-    DIM --> FCT
-    SHD --> FCT
-
-    Source -. "Audit totals" .-> DQ
-    INT -. "DQ checks" .-> DQ
-    REJ -. "Audit totals" .-> DQ
-    FCT -. "Completeness, Validity,<br/>Uniqueness, Consistency, Freshness" .-> DQ
-
-    FCT --> VW
-    DIM --> VW
-    SHD --> VW
-    VW --> BI
+    F["source/01_library_source.sql<br/>source/02_library_changes.sql"] --> SRC["src<br/>facilities | facility_daily | library_visits"]
+    SRC --> STG["stg<br/>stg_facilities | stg_facility_daily | stg_library_visits"]
+    WM[("audit.etl_watermark<br/>(CDC Cutoff)")] -.-> INT
+    STG --> INT["int<br/>Cleaned & Deduplicated"]
+    STG -- "Unfixable rows" --> REJ["rej<br/>rej_facility_daily (12)<br/>rej_library_visits (20)"]
+    SHD["shared<br/>dim_date | dim_term | dim_student<br/>dim_program | dim_college"] --> MART
+    INT --> MART["mart<br/>dim_facility (SCD1/2) | dim_visit_context<br/>fct_facility_day | fct_library_attendance"]
+    MART --> VW["mart.v_facility_usage<br/>(security_invoker = true)"]
+    VW --> BI["Analytical Queries (Q1–Q5)<br/>& RLS Supervisor Views"]
+    SRC & REJ & MART -.-> DQ["audit (sql/03_dq_tests_and_audit.sql)<br/>load_log | test_result (5 DQ) | alert"]
 ```
 
 ### Key Control Checkpoints
