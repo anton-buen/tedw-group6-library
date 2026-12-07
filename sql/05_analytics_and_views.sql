@@ -8,7 +8,7 @@ SELECT
 FROM mart.fct_facility_day AS f;
 
 COMMENT ON COLUMN mart.v_facility_usage.visits_per_open_hour IS
-    'Governed metric: visits per open hour. For aggregates, calculate '
+    '[INTERNAL] Governed metric: visits per open hour. For aggregates, calculate '
     'ROUND(SUM(visits)::numeric / NULLIF(SUM(hours_open), 0), 2), '
     'not an average of daily ratios.';
 
@@ -19,6 +19,7 @@ WHERE a.attrelid = 'mart.v_facility_usage'::regclass
   AND NOT a.attisdropped;
 
 -- Q1: Weekly facility usage, facility totals, type subtotals, and grand total
+\echo 'Q1 - Weekly facility visits with facility-type subtotals and grand total'
 WITH q1_source AS (
     SELECT
         DATE_TRUNC('week', d.full_date)::date AS week_start,
@@ -68,6 +69,7 @@ ORDER BY
     week_start NULLS LAST;
 
 -- Q1 reconciliation: grand total = type subtotals = weekly detail = fact-table total
+\echo 'Q1 reconciliation - ROLLUP totals against fact total'
 WITH q1_source AS (
     SELECT
         DATE_TRUNC('week', d.full_date)::date AS week_start,
@@ -127,6 +129,7 @@ FROM rollup_totals
 CROSS JOIN fact_total;
 
 -- Q2: Rank facilities by weekly visits; ties share a rank
+\echo 'Q2 - Rank facilities by weekly visits'
 WITH weekly_facility_visits AS (
     SELECT
         DATE_TRUNC('week', d.full_date)::date AS week_start,
@@ -166,6 +169,7 @@ FROM ranked_facilities
 ORDER BY week_start, weekly_rank, facility_code;
 
 -- Q3: Compare average daily visits on exam weeks and other weeks
+\echo 'Q3 - Compare exam-week and non-exam-week daily visits'
 WITH daily_visits AS (
     SELECT
         d.full_date,
@@ -188,6 +192,7 @@ GROUP BY is_exam_week
 ORDER BY is_exam_week DESC;
 
 -- Q4: Peak occupancy rate and average bookings per open day for rooms and labs
+\echo 'Q4 - Peak room/lab occupancy and average bookings'
 SELECT
     d.facility_type,
     d.facility_code,
@@ -212,6 +217,7 @@ GROUP BY
 ORDER BY d.facility_type, d.facility_code, d.facility_key;
 
 -- Q5: Library visits per student by college over the attendance date range
+\echo 'Q5 - Library visits per student by college'
 WITH attendance_window AS (
     SELECT
         MIN(d.full_date) AS first_visit_date,
@@ -241,8 +247,7 @@ college_visits AS (
     JOIN shared.dim_date AS d USING (date_key)
     JOIN shared.dim_student AS s
       ON s.student_key = a.student_key
-     AND s.valid_from <= d.full_date
-     AND d.full_date < s.valid_to
+     AND s.student_key <> -1
     JOIN shared.dim_program AS p USING (program_key)
     JOIN shared.dim_college AS c USING (college_key)
     GROUP BY c.college_key
@@ -259,24 +264,30 @@ FROM college_population AS p
 LEFT JOIN college_visits AS v USING (college_key)
 ORDER BY visits_per_student DESC, p.college_name;
 
--- Governed metric check A: aggregate the view directly
+-- [INTERNAL] Governed metric check A: aggregate the view directly
+\echo 'Check A - Governed metric, direct aggregation'
 SELECT
     SUM(visits) AS total_visits,
     SUM(hours_open) AS total_hours_open,
     ROUND(SUM(visits)::numeric / NULLIF(SUM(hours_open), 0), 2) AS visits_per_open_hour
 FROM mart.v_facility_usage;
 
--- Governed metric check B: aggregate by facility first, then roll up
+-- [INTERNAL] Governed metric check B: facility-type subtotals and grand total
+\echo 'Check B - Governed metric by facility type and grand total'
 WITH facility_totals AS (
     SELECT
-        facility_key,
-        SUM(visits) AS total_visits,
-        SUM(hours_open) AS total_hours_open
-    FROM mart.v_facility_usage
-    GROUP BY facility_key
+        f.facility_type,
+        GROUPING(f.facility_type) AS type_rolled_up,
+        SUM(u.visits) AS total_visits,
+        SUM(u.hours_open) AS total_hours_open
+    FROM mart.v_facility_usage AS u
+    JOIN mart.dim_facility AS f USING (facility_key)
+    GROUP BY ROLLUP (f.facility_type)
 )
 SELECT
-    SUM(total_visits) AS total_visits,
-    SUM(total_hours_open) AS total_hours_open,
-    ROUND(SUM(total_visits)::numeric / NULLIF(SUM(total_hours_open), 0), 2) AS visits_per_open_hour
-FROM facility_totals;
+    CASE WHEN type_rolled_up = 1 THEN 'Grand total' ELSE facility_type END AS facility_type,
+    total_visits,
+    total_hours_open,
+    ROUND(total_visits::numeric / NULLIF(total_hours_open, 0), 2) AS visits_per_open_hour
+FROM facility_totals
+ORDER BY type_rolled_up, facility_type;

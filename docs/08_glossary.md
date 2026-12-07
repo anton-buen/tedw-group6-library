@@ -16,3 +16,16 @@
 | Late-arriving row | A row whose business date is old but which reaches you after you loaded that date | a grade posted two weeks late |
 | Partition | One table stored as several pieces by a key such as month, so a query reads only the pieces it needs | LMS events partitioned by month |
 | Governed metric | A measure defined once, in one place, that every query and chart reuses | net sales in the case study |
+
+## Governed metric card: visits per open hour
+
+| Field | Value |
+|---|---|
+| Business definition | The average number of facility visits generated for each open hour. |
+| Formula | `ROUND(SUM(visits)::numeric / NULLIF(SUM(hours_open), 0), 2)` |
+| Source | `mart.fct_facility_day.visits` and `mart.fct_facility_day.hours_open`, exposed by `mart.v_facility_usage`. |
+| Grain | Daily facility rows rolled up to the requested reporting level. |
+| Grain it can be shown at | Facility, facility type, week, and grand-total levels. |
+| Excludes | Closed hours and rows with `hours_open = 0` from the denominator; detail rows must be aggregated before the ratio is calculated. |
+| Owner | Group 6 Query Analyst; `mart.v_facility_usage.visits_per_open_hour` is the governed output. |
+| Check | Run both governed-metric checks; direct view aggregation and facility-first rollup must return the same ratio. |

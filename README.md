@@ -12,6 +12,7 @@ It is not real student data.
 |---|---|
 | The shared dimensions every mart uses, already loaded with data | `shared/01_shared_dimensions.sql` |
 | Your office's raw source data (SQL for `psql`, and the same rows as CSV) | `source/01_library_source.sql`, `source/csv/` |
+| Optional Library + Grades enterprise bonus source | `source/01_grades_source.sql` |
 | A change batch that arrives after your first load | `source/02_library_changes.sql` |
 | What each source column means and what counts as valid | `docs/00_source_data_dictionary.md` |
 | The class standards every group follows | `docs/01_team_contract.md` |

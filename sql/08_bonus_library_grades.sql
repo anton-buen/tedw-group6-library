@@ -3,6 +3,95 @@
 -- Pre-exam period: the 7 days before each exam week, Monday through Saturday.
 -- Lower numeric final_grade is better. Keep 1.00-3.00 in 0.25 steps and 5.00;
 -- INC is valid but excluded from numeric grade averages.
+
+\set ON_ERROR_STOP on
+
+CREATE OR REPLACE VIEW mart.v_fct_grade AS
+WITH term_end_dates AS (
+    SELECT
+        term_key,
+        MAX(full_date) AS term_end_date
+    FROM shared.dim_date
+    WHERE term_key <> -1
+    GROUP BY term_key
+),
+grade_source AS (
+    SELECT
+        NULLIF(BTRIM(grade_id), '') AS grade_id,
+        UPPER(NULLIF(BTRIM(student_id), '')) AS student_id,
+        UPPER(NULLIF(BTRIM(course_code), '')) AS course_code,
+        UPPER(NULLIF(BTRIM(section_code), '')) AS section_code,
+        CASE UPPER(BTRIM(academic_term))
+            WHEN '2025-1' THEN '2025-1'
+            WHEN '1ST SEMESTER 2025-2026' THEN '2025-1'
+            WHEN '2025-2026 1ST SEM' THEN '2025-1'
+            WHEN 'AY2025-26 S1' THEN '2025-1'
+            WHEN '2025-2' THEN '2025-2'
+            WHEN '2ND SEMESTER 2025-2026' THEN '2025-2'
+            WHEN '2025-2026 2ND SEM' THEN '2025-2'
+            WHEN 'AY2025-26 S2' THEN '2025-2'
+        END AS term_code,
+        CASE
+            WHEN BTRIM(final_grade) ~ '^[0-9]+([.][0-9]+)?$'
+            THEN BTRIM(final_grade)::numeric
+        END AS final_grade_numeric,
+        UPPER(BTRIM(final_grade)) = 'INC' AS is_incomplete,
+        CASE
+            WHEN BTRIM(updated_at) ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?$'
+            THEN BTRIM(updated_at)::timestamp
+            ELSE NULL
+        END AS updated_at
+    FROM src.grades
+    WHERE NULLIF(BTRIM(grade_id), '') IS NOT NULL
+),
+ranked_grades AS (
+    SELECT
+        *,
+        ROW_NUMBER() OVER (
+            PARTITION BY grade_id
+            ORDER BY updated_at DESC NULLS LAST
+        ) AS version_rank
+    FROM grade_source
+),
+latest_valid_grades AS (
+    SELECT *
+    FROM ranked_grades
+    WHERE version_rank = 1
+      AND (
+          is_incomplete
+          OR final_grade_numeric IN (
+              1.00, 1.25, 1.50, 1.75, 2.00, 2.25,
+              2.50, 2.75, 3.00, 5.00
+          )
+      )
+)
+SELECT
+    g.grade_id,
+    s.student_key,
+    c.course_key,
+    COALESCE(sec.section_key, -1) AS section_key,
+    t.term_key,
+    g.final_grade_numeric,
+    g.is_incomplete,
+    c.units
+FROM latest_valid_grades AS g
+JOIN shared.dim_term AS t
+  ON t.term_code = g.term_code
+JOIN term_end_dates AS ted
+  ON ted.term_key = t.term_key
+JOIN shared.dim_course AS c
+  ON UPPER(BTRIM(c.course_code)) = g.course_code
+ AND c.course_key <> -1
+LEFT JOIN shared.dim_section AS sec
+  ON sec.course_key = c.course_key
+ AND sec.term_key = t.term_key
+ AND UPPER(BTRIM(sec.section_code)) = g.section_code
+JOIN shared.dim_student AS s
+  ON s.student_id = g.student_id
+ AND s.valid_from <= ted.term_end_date
+ AND ted.term_end_date < s.valid_to
+ AND s.student_key <> -1;
+
 WITH attendance_window AS (
     SELECT
         d.term_key,
@@ -88,77 +177,37 @@ term_usage AS (
     FROM daily_periods
     GROUP BY term_key
 ),
-grade_source AS (
-    SELECT
-        NULLIF(BTRIM(grade_id), '') AS grade_id,
-        UPPER(NULLIF(BTRIM(student_id), '')) AS student_id,
-        CASE UPPER(BTRIM(academic_term))
-            WHEN '2025-1' THEN '2025-1'
-            WHEN '1ST SEMESTER 2025-2026' THEN '2025-1'
-            WHEN '2025-2026 1ST SEM' THEN '2025-1'
-            WHEN 'AY2025-26 S1' THEN '2025-1'
-            WHEN '2025-2' THEN '2025-2'
-            WHEN '2ND SEMESTER 2025-2026' THEN '2025-2'
-            WHEN '2025-2026 2ND SEM' THEN '2025-2'
-            WHEN 'AY2025-26 S2' THEN '2025-2'
-        END AS term_code,
-        CASE
-            WHEN BTRIM(final_grade) ~ '^[0-9]+([.][0-9]+)?$'
-            THEN BTRIM(final_grade)::numeric
-        END AS final_grade_numeric,
-        NULLIF(BTRIM(updated_at), '')::timestamp AS updated_at
-    FROM src.grades
-    WHERE NULLIF(BTRIM(grade_id), '') IS NOT NULL
-),
-ranked_grades AS (
-    SELECT
-        *,
-        ROW_NUMBER() OVER (
-            PARTITION BY grade_id
-            ORDER BY updated_at DESC NULLS LAST
-        ) AS version_rank
-    FROM grade_source
-),
 student_term_grades AS (
     SELECT
-        s.student_id,
-        t.term_key,
-        AVG(g.final_grade_numeric) AS avg_final_grade
-    FROM ranked_grades AS g
-    JOIN shared.dim_student AS s
-      ON s.student_id = g.student_id
-     AND s.is_current
-    JOIN shared.dim_term AS t
-      ON t.term_code = g.term_code
-    WHERE g.version_rank = 1
-      AND g.final_grade_numeric IN (
-          1.00, 1.25, 1.50, 1.75, 2.00, 2.25,
-          2.50, 2.75, 3.00, 5.00
-      )
-    GROUP BY s.student_id, t.term_key
+        student_key,
+        term_key,
+        AVG(final_grade_numeric) AS avg_final_grade
+    FROM mart.v_fct_grade
+    WHERE NOT is_incomplete
+    GROUP BY student_key, term_key
 ),
 student_pre_exam_visits AS (
     SELECT
-        s.student_id,
+        a.student_key,
         d.term_key,
         COUNT(*) AS pre_exam_visits
     FROM mart.fct_library_attendance AS a
     JOIN shared.dim_date AS d USING (date_key)
-    JOIN shared.dim_student AS s USING (student_key)
     JOIN pre_exam_days AS ped
       ON ped.term_key = d.term_key
      AND ped.full_date = d.full_date
-    GROUP BY s.student_id, d.term_key
+    WHERE a.student_key <> -1
+    GROUP BY a.student_key, d.term_key
 ),
 student_grade_usage AS (
     SELECT
-        g.student_id,
+        g.student_key,
         g.term_key,
         g.avg_final_grade,
         COALESCE(v.pre_exam_visits, 0) AS pre_exam_visits
     FROM student_term_grades AS g
     LEFT JOIN student_pre_exam_visits AS v
-      ON v.student_id = g.student_id
+      ON v.student_key = g.student_key
      AND v.term_key = g.term_key
 ),
 grade_association AS (
