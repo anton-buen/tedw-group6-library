@@ -8,21 +8,26 @@ Run PowerShell commands from the project root using the same PowerShell session,
 
 Apply the approved `mart.v_facility_usage` definition, then run `sql/07_rls_governance.sql` so the supervisor role and RLS policies are configured before taking the recovery backup. That script defines `sup_room` as the supervisor role; if your setup differs, use the configured role consistently in the checks below.
 
-Configure a local PostgreSQL password file for the `postgres` connection before timing these commands. On Windows, PostgreSQL's default passfile is `%APPDATA%\postgresql\pgpass.conf`; restrict access to your Windows account and do not commit or share the file. The examples omit `-W` so password entry is not included in `Measure-Command` timings. Never put the password in this guide, the command line, or a committed file.
+Configure a local PostgreSQL password file for the `postgres` connection before timing these commands. On Windows, PostgreSQL's default passfile is `%APPDATA%\postgresql\pgpass.conf`; restrict access to your Windows account and do not commit or share the file. The commands use `-w` to fail rather than prompt if the passfile does not match. `pg_dumpall` connects to `tedw` so it uses the same passfile entry. Never put the password in this guide, the command line, or a committed file.
 
 Run in PowerShell:
 
 ```powershell
-$BackupFile = Join-Path $env:TEMP "tedw_backup.dump"
-$GlobalsFile = Join-Path $env:TEMP "tedw_globals.sql"
+$Stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+$BackupFile = Join-Path $env:TEMP "tedw_recovery_$Stamp.dump"
+$GlobalsFile = Join-Path $env:TEMP "tedw_globals_$Stamp.sql"
 
-Measure-Command {
-    & "C:\Program Files\PostgreSQL\18\bin\pg_dump.exe" -Fc -U postgres -d tedw -f $BackupFile
+$DatabaseBackupTime = Measure-Command {
+    & "C:\Program Files\PostgreSQL\18\bin\pg_dump.exe" -w -Fc -U postgres -d tedw -f $BackupFile
 }
+if ($LASTEXITCODE -ne 0) { throw "pg_dump failed with exit code $LASTEXITCODE" }
+$DatabaseBackupTime
 
-Measure-Command {
-    & "C:\Program Files\PostgreSQL\18\bin\pg_dumpall.exe" --globals-only -U postgres -f $GlobalsFile
+$GlobalsBackupTime = Measure-Command {
+    & "C:\Program Files\PostgreSQL\18\bin\pg_dumpall.exe" -w --globals-only --database=tedw -U postgres -f $GlobalsFile
 }
+if ($LASTEXITCODE -ne 0) { throw "pg_dumpall failed with exit code $LASTEXITCODE" }
+$GlobalsBackupTime
 
 Get-Item $BackupFile, $GlobalsFile | Select-Object Name, Length
 ```
@@ -115,9 +120,11 @@ This intentionally removes dependent objects such as `mart.v_facility_usage`. Sa
 In the PowerShell session where `$BackupFile` is set:
 
 ```powershell
-Measure-Command {
-    & "C:\Program Files\PostgreSQL\18\bin\pg_restore.exe" -U postgres -d tedw -n mart -t fct_facility_day $BackupFile
+$SingleRestoreTime = Measure-Command {
+    & "C:\Program Files\PostgreSQL\18\bin\pg_restore.exe" -w -U postgres -d tedw -n mart -t fct_facility_day $BackupFile
 }
+if ($LASTEXITCODE -ne 0) { throw "Single-table restore failed with exit code $LASTEXITCODE" }
+$SingleRestoreTime
 ```
 
 Record the elapsed time. Reconnect to `tedw` if needed, run the same eight-column catalog check, and save the output. This is the intentionally incomplete, table-only recovery checkpoint. Record whether RLS is off, policies/indexes/primary key/FKs are absent, and dependent views are absent; use actual catalog output rather than assumed values.
@@ -127,28 +134,45 @@ Record the elapsed time. Reconnect to `tedw` if needed, run the same eight-colum
 After saving the single-table checkpoint, run a full restore from the same fresh archive:
 
 ```powershell
-Measure-Command {
-    & "C:\Program Files\PostgreSQL\18\bin\pg_restore.exe" --clean --if-exists --exit-on-error -U postgres -d tedw $BackupFile
+$FullRestoreTime = Measure-Command {
+    & "C:\Program Files\PostgreSQL\18\bin\pg_restore.exe" --clean --if-exists --exit-on-error -w -U postgres -d tedw $BackupFile
 }
+if ($LASTEXITCODE -ne 0) { throw "Full restore failed with exit code $LASTEXITCODE" }
+$FullRestoreTime
 ```
 
 Record the elapsed time. `--clean --if-exists` replaces archived objects in the existing `tedw` database. For this drill the PostgreSQL roles remain in place, so the globals backup is not replayed. On a rebuilt cluster, restore globals only through the team's approved process before restoring the database; do not blindly replay them over existing roles.
 
 ## 6. Verify full recovery and RLS
 
-Reconnect to `tedw`, set `manager_role` to the same configured role, and run the eight-column check again. Confirm the fact row count and `metric_total` match the pre-drop values, RLS is enabled, expected policies/indexes/FKs and dependent view are present, and the manager grant matches the pre-drop state. Then rerun the supervisor proof test from `sql/07_rls_governance.sql` and record its result. The test should demonstrate that `sup_room` still sees only its permitted facility type.
+Reconnect to `tedw`, set `manager_role` to the same configured role, and run the eight-column check again. Confirm the fact row count and `metric_total` match the pre-drop values, RLS is enabled, expected policies/indexes/FKs and dependent view are present, and the manager grant matches the pre-drop state. Then rerun the supervisor proof test from `sql/07_rls_governance.sql` and record its result. The test should demonstrate that `sup_room` still sees only its permitted facility type. The final permission-denied message from the supervisor write test is expected; the script disables `ON_ERROR_STOP` for that statement and continues to `RESET ROLE`.
 
 ## Recorded evidence
 
 | Drill step | Recorded evidence |
 |---|---|
-| Fresh database and globals backups | Commands, actual elapsed times, and file sizes |
-| Before drop | Eight-column catalog check, metric-view existence, and supervisor-role RLS test |
-| Intentional break | `DROP TABLE mart.fct_facility_day CASCADE;` output; note that dependent views were dropped |
-| Single-table restore | `pg_restore -n mart -t fct_facility_day` command and elapsed time |
-| After single-table restore | Eight-column catalog output showing the actual partial-recovery state |
-| Full restore | Full `pg_restore --clean --if-exists` command and elapsed time |
-| After full restore | Eight-column catalog check, matching fact totals, dependent view, and passing supervisor-role RLS test |
+| Fresh database backup | `$env:TEMP\tedw_recovery_20261208_140609.dump`; `pg_dump -w -Fc -U postgres -d tedw`; 0.365 s; 510,835 bytes (0.49 MiB). Archive listing verified as custom format with 136 TOC entries. |
+| Globals backup | `$env:TEMP\tedw_globals_20261208_140609.sql`; `pg_dumpall -w --globals-only --database=tedw -U postgres`; 0.193 s; 1,059 bytes (1.03 KiB). Roles remained in place, so this file was not replayed. |
+| Before drop | Eight-column catalog snapshot below; `mart.v_facility_usage` existed. Supervisor saw 444 ROOM rows / 816 visits in both fact and view, 0 LAB rows, and could not select student PII. |
+| Intentional break | `DROP TABLE mart.fct_facility_day CASCADE;` returned `NOTICE: drop cascades to view mart.v_facility_usage` and `DROP TABLE`. |
+| Single-table restore | `pg_restore -w -U postgres -d tedw -n mart -t fct_facility_day`; 0.139 s. |
+| After single-table restore | Eight-column snapshot below: the 1,776 rows / 12,362 visits returned, but RLS, policy, index, FKs, and dependent view were absent. |
+| Full restore | `pg_restore --clean --if-exists --exit-on-error -w -U postgres -d tedw`; 0.634 s. |
+| After full restore | Eight-column snapshot matched the pre-drop state. The metric view returned; `fct_library_attendance` had 7,056 rows; supervisor again saw 444 ROOM rows / 816 visits in both fact and view, 0 LAB rows, and no student-PII access. |
+
+### Eight-column catalog snapshots
+
+The `metric_view` column records the separate `to_regclass('mart.v_facility_usage')` check.
+
+| Snapshot | metric_view | fct_rows | metric_total | rls_on | policies | indexes | foreign_keys | views_on_it | mgr_grant |
+|---|---|---:|---:|---|---:|---:|---:|---:|---|
+| Before drop | `mart.v_facility_usage` | 1,776 | 12,362 | true | 1 | 1 | 3 | 1 | true |
+| After single-table restore | `NULL` | 1,776 | 12,362 | false | 0 | 0 | 0 | 0 | true |
+| After full restore | `mart.v_facility_usage` | 1,776 | 12,362 | true | 1 | 1 | 3 | 1 | true |
+
+### What this proves
+
+The full restore returned the facility fact totals (1,776 rows and 12,362 visits), library-attendance row count (7,056), dependent metric view, indexes, foreign keys, grants, and RLS policy to the recorded pre-drop state. The supervisor again saw only ROOM data (444 rows / 816 visits) in both the fact and metric view, while LAB rows remained hidden and student PII remained inaccessible.
 
 ## Backup-file handling
 
