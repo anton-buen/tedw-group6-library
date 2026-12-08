@@ -4,28 +4,30 @@ Run PowerShell commands from the project root using the same PowerShell session,
 
 > **Destructive drill:** `DROP TABLE mart.fct_facility_day CASCADE` also drops dependent objects, including `mart.v_facility_usage`. Do not run it until the view and RLS controls exist in `tedw`, the fresh backup has completed, and the pre-drop evidence is recorded. Do not allow database writes between the backup and full restore.
 
-## 1. Confirm prerequisites and take fresh backups
+## 1. Confirm prerequisites and take backups
 
-The database backup previously recorded for this drill was taken while `mart.v_facility_usage` was absent. It is not a valid recovery point for proving that the view can be restored. Apply the approved view definition, then run `sql/07_rls_governance.sql` so the supervisor role and RLS policies are configured before taking a fresh database backup. That script defines `sup_room` as the supervisor role; if your setup differs, use the configured role consistently in the checks below.
+Apply the approved `mart.v_facility_usage` definition, then run `sql/07_rls_governance.sql` so the supervisor role and RLS policies are configured before taking the recovery backup. That script defines `sup_room` as the supervisor role; if your setup differs, use the configured role consistently in the checks below.
 
-In PowerShell:
+Configure a local PostgreSQL password file for the `postgres` connection before timing these commands. On Windows, PostgreSQL's default passfile is `%APPDATA%\postgresql\pgpass.conf`; restrict access to your Windows account and do not commit or share the file. The examples omit `-W` so password entry is not included in `Measure-Command` timings. Never put the password in this guide, the command line, or a committed file.
+
+Run in PowerShell:
 
 ```powershell
 $BackupFile = Join-Path $env:TEMP "tedw_backup.dump"
 $GlobalsFile = Join-Path $env:TEMP "tedw_globals.sql"
 
 Measure-Command {
-    & "C:\Program Files\PostgreSQL\18\bin\pg_dump.exe" -Fc -U postgres -W -d tedw -f $BackupFile
+    & "C:\Program Files\PostgreSQL\18\bin\pg_dump.exe" -Fc -U postgres -d tedw -f $BackupFile
 }
 
 Measure-Command {
-    & "C:\Program Files\PostgreSQL\18\bin\pg_dumpall.exe" --globals-only -U postgres -W -f $GlobalsFile
+    & "C:\Program Files\PostgreSQL\18\bin\pg_dumpall.exe" --globals-only -U postgres -f $GlobalsFile
 }
 
 Get-Item $BackupFile, $GlobalsFile | Select-Object Name, Length
 ```
 
-Enter the `postgres` password at each prompt. Record both elapsed times and file sizes. The globals dump contains cluster-level objects such as roles; retain it securely.
+Record both elapsed times and file sizes. The globals dump contains cluster-level objects such as roles; retain it securely.
 
 ## 2. Run the eight-column catalog check before the drop
 
@@ -96,7 +98,7 @@ SELECT
 FROM target;
 ```
 
-If your instructor provided a specific Module 8, Ch. 10.4 catalog query, use that exact query instead and preserve its eight output columns. The `mgr_grant` check must use the actual configured role. Separately run `sql/07_rls_governance.sql`'s supervisor proof test and record its result before the drop.
+The `mgr_grant` check must use the actual configured role. Separately run `sql/07_rls_governance.sql`'s supervisor proof test and record its result before the drop.
 
 ## 3. Intentionally drop the fact table
 
@@ -114,7 +116,7 @@ In the PowerShell session where `$BackupFile` is set:
 
 ```powershell
 Measure-Command {
-    & "C:\Program Files\PostgreSQL\18\bin\pg_restore.exe" -U postgres -W -d tedw -n mart -t fct_facility_day $BackupFile
+    & "C:\Program Files\PostgreSQL\18\bin\pg_restore.exe" -U postgres -d tedw -n mart -t fct_facility_day $BackupFile
 }
 ```
 
@@ -126,7 +128,7 @@ After saving the single-table checkpoint, run a full restore from the same fresh
 
 ```powershell
 Measure-Command {
-    & "C:\Program Files\PostgreSQL\18\bin\pg_restore.exe" --clean --if-exists --exit-on-error -U postgres -W -d tedw $BackupFile
+    & "C:\Program Files\PostgreSQL\18\bin\pg_restore.exe" --clean --if-exists --exit-on-error -U postgres -d tedw $BackupFile
 }
 ```
 
@@ -140,7 +142,6 @@ Reconnect to `tedw`, set `manager_role` to the same configured role, and run the
 
 | Drill step | Recorded evidence |
 |---|---|
-| Initial backups (taken before the metric view existed) | Database: 3.841 s, 485,741 bytes; globals: 2.253 s, 671 bytes. Not the final recovery point; retake after the view and RLS setup are present. |
 | Fresh database and globals backups | Commands, actual elapsed times, and file sizes |
 | Before drop | Eight-column catalog check, metric-view existence, and supervisor-role RLS test |
 | Intentional break | `DROP TABLE mart.fct_facility_day CASCADE;` output; note that dependent views were dropped |
@@ -148,8 +149,6 @@ Reconnect to `tedw`, set `manager_role` to the same configured role, and run the
 | After single-table restore | Eight-column catalog output showing the actual partial-recovery state |
 | Full restore | Full `pg_restore --clean --if-exists` command and elapsed time |
 | After full restore | Eight-column catalog check, matching fact totals, dependent view, and passing supervisor-role RLS test |
-
-Use actual command output and timings as evidence; do not fill in expected values in advance.
 
 ## Backup-file handling
 
