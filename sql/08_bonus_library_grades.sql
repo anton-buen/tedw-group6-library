@@ -6,7 +6,8 @@
 
 \set ON_ERROR_STOP on
 
-CREATE OR REPLACE VIEW mart.v_fct_grade WITH (security_invoker = true) AS
+CREATE OR REPLACE VIEW mart.v_fct_grade 
+WITH (security_invoker = true) AS
 WITH term_end_dates AS (
     SELECT
         term_key,

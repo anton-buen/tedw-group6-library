@@ -5,7 +5,7 @@ Read it, write your group name and every member's name at the bottom, and put th
 
 | Item | Standard |
 |---|---|
-| Database | PostgreSQL 16. One database per group, named `tedw` |
+| Database | PostgreSQL 16+. One database per group, named `tedw` |
 | Schemas | `src` source (read only) · `stg` staging · `int` intermediate · `mart` your mart · `shared` shared dimensions · `rej` rejects · `audit` load log, watermarks, test results |
 | Table prefixes | `stg_` staging, `int_` intermediate, `dim_` dimension, `fct_` fact |
 | Shared dimensions | `shared.dim_date`, `dim_term`, `dim_college`, `dim_program`, `dim_student`, `dim_course`, `dim_section`. Given in `shared/01_shared_dimensions.sql`. Nobody changes their keys or codes |
@@ -16,7 +16,7 @@ Read it, write your group name and every member's name at the bottom, and put th
 | Student id | Trimmed, upper case, `S` + 7 digits, for example `S2024101` |
 | Colleges | Exactly 5: `CCS`, `CoE`, `CBA`, `CAL`, `CoS` |
 | A "current" row | `is_current = true` and `valid_to = 9999-12-31` |
-| Finding a Type 2 row | By the business key **and** the day: `valid_from` ≤ day < `valid_to` |
+| Finding a Type 2 row | By the business key **and** the day: `valid_from` <= day < `valid_to` |
 | Facts | Additive measures are stored as numbers, never as text. Money is `numeric(12,2)` in pesos |
 | Rejects | A row that a rule cannot fix goes to a `rej` table with the reason. Nobody guesses a value |
 | Audit rule | Source rows = loaded + rejected + duplicates removed, after every load |
@@ -26,14 +26,14 @@ Read it, write your group name and every member's name at the bottom, and put th
 **Changing a shared dimension.** Only the Registrar group applies changes to `shared.dim_student` (its deep-dive topic),
 and only in its own database. The other groups do not need that change to finish.
 
-**Group:** ____________________   **Office:** ____________________
+**Group:** Project Group 6   **Office:** Library and Facilities Use
 
 | Member | Role | Signature or typed name | Date |
 |---|---|---|---|
-| | Data Architect | | |
-| | ETL Engineer | | |
-| | Data Steward | | |
-| | Performance Tuner | | |
-| | Query Analyst | | |
+| Antonio Buenafe | Data Architect | Antonio Buenafe | 2026-12-08 |
+| Marc Stephen Pangan | ETL Engineer | Marc Stephen Pangan | 2026-12-08 |
+| Althea Kate Fian | Data Steward | Althea Kate Fian | 2026-12-08 |
+| Dwayne Anthony Ilano | Performance Tuner | Dwayne Anthony Ilano | 2026-12-08 |
+| Andrei Cupalao | Query Analyst | Andrei Cupalao | 2026-12-08 |
 
 In a 4-member group the Data Architect also covers the Data Steward.
