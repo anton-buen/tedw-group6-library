@@ -30,10 +30,10 @@ and only in its own database. The other groups do not need that change to finish
 
 | Member | Role | Signature or typed name | Date |
 |---|---|---|---|
-| Antonio Buenafe | Data Architect | Antonio Buenafe | 2026-12-08 |
-| Marc Stephen Pangan | ETL Engineer | Marc Stephen Pangan | 2026-12-08 |
-| Althea Kate Fian | Data Steward | Althea Kate Fian | 2026-12-08 |
-| Dwayne Anthony Ilano | Performance Tuner | Dwayne Anthony Ilano | 2026-12-08 |
-| Andrei Cupalao | Query Analyst | Andrei Cupalao | 2026-12-08 |
+| Antonio Buenafe | Data Architect | Antonio Buenafe | 2026-12-05 |
+| Marc Stephen Pangan | ETL Engineer | Marc Stephen Pangan | 2026-12-06 |
+| Althea Kate Fian | Data Steward | Althea Kate Fian | 2026-12-06 |
+| Dwayne Anthony Ilano | Performance Tuner | Dwayne Anthony Ilano | 2026-12-06 |
+| Andrei Cupalao | Query Analyst | Andrei Cupalao | 2026-12-06 |
 
 In a 4-member group the Data Architect also covers the Data Steward.
