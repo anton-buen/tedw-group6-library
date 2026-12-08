@@ -29,3 +29,16 @@
 | Excludes | Closed hours and rows with `hours_open = 0` from the denominator; detail rows must be aggregated before the ratio is calculated. |
 | Owner | Group 6 Query Analyst; `mart.v_facility_usage.visits_per_open_hour` is the governed output. |
 | Check | Run both governed-metric checks; direct view aggregation and facility-first rollup must return the same ratio. |
+
+## Dashboard metric card: library visits
+
+| Field | Value |
+|---|---|
+| Business definition | Number of validated student ID taps recorded at library facilities. |
+| Formula | `SUM(visits)` from `mart.v_library_dashboard`, where each daily facility row's `visits` is the count of matching `mart.fct_library_attendance` rows. |
+| Source | `mart.fct_library_attendance`, grouped by library facility and open date in `mart.v_library_dashboard`. |
+| Grain | One row per library facility per open date; dates with no valid taps have `visits = 0`. |
+| Filter | Dashboard `term_code`; default `2025-2` (Second Semester). |
+| Excludes | Rooms, labs, visitors without a valid student ID tap, and student identifiers. |
+| Owner | Group 6 Query Analyst. |
+| Check | `sql/09_library_dashboard.sql` reconciles the view totals to the library attendance fact per term. |

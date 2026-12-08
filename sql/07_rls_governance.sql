@@ -9,7 +9,18 @@ SET client_min_messages = warning;
 BEGIN;
 
 -- 1. Create NOLOGIN group role and LOGIN supervisor role (no password committed to Git)
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'facility_supervisor_grp') THEN CREATE ROLE facility_supervisor_grp NOLOGIN; END IF;      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sup_room') THEN CREATE ROLE sup_room LOGIN INHERIT; END IF; END $$;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'facility_supervisor_grp') THEN
+        CREATE ROLE facility_supervisor_grp NOLOGIN;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sup_room') THEN
+        CREATE ROLE sup_room LOGIN INHERIT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'metabase_library_ro') THEN
+        CREATE ROLE metabase_library_ro LOGIN NOINHERIT;
+    END IF;
+END $$;
 
 GRANT facility_supervisor_grp TO sup_room;
 
@@ -26,8 +37,20 @@ GRANT SELECT ON
 TO facility_supervisor_grp;
 REVOKE SELECT ON shared.dim_student FROM facility_supervisor_grp;
 GRANT SELECT ON audit.facility_supervisor TO facility_supervisor_grp;
+GRANT SELECT ON audit.load_log TO facility_supervisor_grp;
+GRANT USAGE ON SCHEMA mart, shared, audit TO metabase_library_ro;
+GRANT SELECT ON
+    mart.dim_facility,
+    mart.fct_facility_day,
+    mart.fct_library_attendance,
+    shared.dim_date,
+    shared.dim_term,
+    audit.load_log
+TO metabase_library_ro;
 
 DO $$ BEGIN IF to_regclass('mart.v_facility_usage') IS NOT NULL THEN EXECUTE 'GRANT SELECT ON mart.v_facility_usage TO facility_supervisor_grp'; END IF; END $$;
+DO $$ BEGIN IF to_regclass('mart.v_library_dashboard') IS NOT NULL THEN EXECUTE 'GRANT SELECT ON mart.v_library_dashboard TO facility_supervisor_grp'; END IF; END $$;
+DO $$ BEGIN IF to_regclass('mart.v_library_dashboard') IS NOT NULL THEN EXECUTE 'GRANT SELECT ON mart.v_library_dashboard TO metabase_library_ro'; END IF; END $$;
 
 -- 3. Map the supervisor role to a single facility_type ('ROOM')
 INSERT INTO audit.facility_supervisor (role_name, facility_type)
@@ -65,6 +88,32 @@ CREATE POLICY rls_fct_library_attendance_supervisor
             FROM mart.dim_facility df
             JOIN audit.facility_supervisor fs USING (facility_type)
             WHERE fs.role_name = current_user
+        )
+    );
+
+DROP POLICY IF EXISTS rls_fct_facility_day_metabase_library ON mart.fct_facility_day;
+CREATE POLICY rls_fct_facility_day_metabase_library
+    ON mart.fct_facility_day
+    FOR SELECT
+    TO metabase_library_ro
+    USING (
+        facility_key IN (
+            SELECT df.facility_key
+            FROM mart.dim_facility AS df
+            WHERE df.facility_type = 'LIBRARY'
+        )
+    );
+
+DROP POLICY IF EXISTS rls_fct_library_attendance_metabase_library ON mart.fct_library_attendance;
+CREATE POLICY rls_fct_library_attendance_metabase_library
+    ON mart.fct_library_attendance
+    FOR SELECT
+    TO metabase_library_ro
+    USING (
+        facility_key IN (
+            SELECT df.facility_key
+            FROM mart.dim_facility AS df
+            WHERE df.facility_type = 'LIBRARY'
         )
     );
 
@@ -113,7 +162,27 @@ WHERE df.facility_type = 'LAB';
 \echo '=== RLS PROOF TEST 4: RA 10173 PII protection check on shared.dim_student ==='
 SELECT has_table_privilege('sup_room', 'shared.dim_student', 'SELECT') AS sup_room_can_select_student_pii;
 
-\echo '=== RLS PROOF TEST 5: Supervisor write attempt blocked ==='
+\echo '=== RLS PROOF TEST 5: Metabase role sees library data only ==='
+SET ROLE metabase_library_ro;
+
+SELECT
+    current_user AS active_role,
+    COUNT(*) AS dashboard_rows,
+    COALESCE(SUM(visits), 0) AS library_visits
+FROM mart.v_library_dashboard;
+
+SELECT
+    COUNT(*) AS room_rows_visible,
+    has_table_privilege(current_user, 'shared.dim_student', 'SELECT') AS can_select_student_pii,
+    has_table_privilege(current_user, 'mart.fct_library_attendance', 'INSERT') AS can_insert_attendance
+FROM mart.fct_facility_day AS f
+JOIN mart.dim_facility AS d USING (facility_key)
+WHERE d.facility_type = 'ROOM';
+
+RESET ROLE;
+
+\echo '=== RLS PROOF TEST 6: Supervisor write attempt blocked ==='
+SET ROLE sup_room;
 \set ON_ERROR_STOP off
 INSERT INTO mart.fct_facility_day (
     facility_key, date_key, term_key, visits, bookings, hours_open, peak_occupancy, source_updated_at
