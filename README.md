@@ -49,12 +49,15 @@ psql -P pager=off -v ON_ERROR_STOP=1 -d tedw -f source/02_library_changes.sql
 psql -P pager=off -v ON_ERROR_STOP=1 -d tedw -f sql/04_incremental_cdc.sql
 psql -P pager=off -v ON_ERROR_STOP=1 -d tedw -f sql/03_dq_tests_and_audit.sql
 
-# 4. Create governed metric view + run Q1-Q5, benchmark index tuning, and apply RLS governance
+# 4. Create governed metric view + run Q1-Q5 and create the optional library dashboard view
 psql -P pager=off -v ON_ERROR_STOP=1 -d tedw -f sql/05_analytics_and_views.sql
+psql -P pager=off -v ON_ERROR_STOP=1 -d tedw -f sql/09_library_dashboard.sql
+
+# 5. Benchmark index tuning and apply RLS governance
 psql -P pager=off -v ON_ERROR_STOP=1 -d tedw -f sql/06_performance_tune.sql
 psql -P pager=off -v ON_ERROR_STOP=1 -d tedw -f sql/07_rls_governance.sql
 
-# 5. Optional enterprise bonus: load Grades source and run cross-mart pre-exam + grade analysis
+# 6. Optional enterprise bonus: load Grades source and run cross-mart pre-exam + grade analysis
 psql -P pager=off -v ON_ERROR_STOP=1 -d tedw -f source/01_grades_source.sql
 psql -P pager=off -v ON_ERROR_STOP=1 -d tedw -f sql/08_bonus_library_grades.sql
 ```
@@ -67,6 +70,7 @@ psql -P pager=off -v ON_ERROR_STOP=1 -d tedw -f sql/08_bonus_library_grades.sql
 - **Factless attendance fact (`mart.fct_library_attendance`):** One row per student ID tap (`6,714` initial rows; `7,056` post-CDC rows) with `visit_id` kept as a degenerate dimension.
 - **Dimensions:** Conformed `shared.dim_date`, `shared.dim_term`, `shared.dim_student` (SCD Type 2, joined to `dim_program` and `dim_college`), plus office-owned `mart.dim_facility` (hybrid SCD1/SCD2) and junk dimension `mart.dim_visit_context` (`12` combinations of `time_slot`, `day_type`, and `exam_period`).
 - **Governed metric view (`mart.v_facility_usage`):** Row-level `security_invoker = true` view exposing `visits_per_open_hour`; rollups always compute `ROUND(SUM(visits)::numeric / NULLIF(SUM(hours_open), 0), 2)` (`0.61` campus-wide).
+- **Library dashboard view (`mart.v_library_dashboard`):** Privacy-safe daily counts of valid library ID taps by facility, date, term, and exam-week flag. Dashboard totals use `SUM(visits)`; this deliberately differs from total facility gate headcount.
 - **Governance & RLS:** Group role `facility_supervisor_grp` (`NOLOGIN`) and `sup_room` (`LOGIN`) restrict supervisor queries to `ROOM` rows (`444` rows / `816` visits) while revoking `SELECT` on `shared.dim_student` PII under RA 10173.
 
 ## Business Questions Answered (`sql/05_analytics_and_views.sql` & `sql/08_bonus_library_grades.sql`)
@@ -93,7 +97,9 @@ psql -P pager=off -v ON_ERROR_STOP=1 -d tedw -f sql/08_bonus_library_grades.sql
 | `sql/03_dq_tests_and_audit.sql` | Non-circular `stg - DISTINCT stg` row/measure audit totals (`gap = 0`), 5 DQ test dimensions, and dynamic freshness alerts |
 | `sql/04_incremental_cdc.sql` | Schema-drift check (`information_schema.columns`), watermark-filtered CDC `MERGE`, and 2-case idempotency proof |
 | `sql/05_analytics_and_views.sql` | `mart.v_facility_usage` (`security_invoker = true`), Q1–Q5, and governed-metric Checks A & B |
+| `sql/09_library_dashboard.sql` | `mart.v_library_dashboard` (`security_invoker = true`), privacy-safe library visit counts, and per-term reconciliation |
 | `sql/06_performance_tune.sql` | Non-interactive `\gset` `EXPLAIN (ANALYZE, BUFFERS)` baseline vs. B-tree index (`Index Only Scan`, `0` heap fetches) |
-| `sql/07_rls_governance.sql` | Least-privilege grants, RA 10173 `shared.dim_student` PII revoke, RLS policies, and owner vs. `sup_room` proof tests |
+| `sql/07_rls_governance.sql` | Least-privilege grants, RA 10173 `shared.dim_student` PII revoke, ROOM supervisor RLS, and a library-only read-only `metabase_library_ro` role with proof tests |
 | `sql/08_bonus_library_grades.sql` | `mart.v_fct_grade` (`security_invoker = true`) cleaning/dedup view and Library + Grades conformed bonus query |
-| `docs/` | Team contract (`01`), bus matrix & peer critiques (`02`), evidence checklist (`03`), lineage (`05`), 1-page runbook (`06`), glossary & metric card (`08`), ADR & dimensional model (`09`), timed recovery drill (`10`), and ETL signoff (`11`) |
+| `dashboard/` | Optional Metabase dashboard export or project file |
+| `docs/` | Team contract (`01`), bus matrix & peer critiques (`02`), evidence checklist (`03`), dashboard setup (`04`), lineage (`05`), 1-page runbook (`06`), glossary & metric cards (`08`), ADR & dimensional model (`09`), timed recovery drill (`10`), and ETL signoff (`11`) |

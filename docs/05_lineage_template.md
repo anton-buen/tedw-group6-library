@@ -13,6 +13,10 @@ flowchart LR
     INT --> MART["mart<br/>dim_facility (SCD1/2) | dim_visit_context<br/>fct_facility_day | fct_library_attendance"]
     MART --> VW["mart.v_facility_usage<br/>(security_invoker = true)"]
     VW --> BI["Analytical Queries (Q1–Q5)<br/>& RLS Supervisor Views"]
+    MART --> DASH["mart.v_library_dashboard<br/>Daily library ID-tap counts<br/>(security_invoker = true)"]
+    SHD --> DASH
+    DQ -. "latest library_visits load date" .-> DASH
+    DASH --> DBI["Metabase Dashboard<br/>term-filtered weekly trend & library-space totals"]
     SRC & REJ & MART -.-> DQ["audit (sql/03_dq_tests_and_audit.sql)<br/>load_log | test_result (5 DQ) | alert"]
 ```
 
